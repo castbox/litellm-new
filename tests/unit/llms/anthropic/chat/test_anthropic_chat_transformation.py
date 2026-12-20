@@ -11306,7 +11306,10 @@ def test_transform_request_drops_clear_thinking_edit_for_disabled_thinking_only_
 
 
 @pytest.mark.parametrize("endpoint", ["chat", "responses"])
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    ["claude-opus-5-5", "claude-sonnet-5-5", "xinyuanzhi-bedrock-claude-sonnet-5-5", "xinyuanzhi-bedrock-claude-opus-5-5"],
+)
 @pytest.mark.parametrize("source", ["reasoning", "top", "extra", "none", "schema"])
 async def test_structured_chat_output_on_the_wire(respx_mock, monkeypatch, endpoint, model, source):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -11329,7 +11332,7 @@ async def test_structured_chat_output_on_the_wire(respx_mock, monkeypatch, endpo
             options["reasoning"] = {"effort": effort}
         if source == "reasoning":
             options["thinking"] = thinking
-    if source == "none" and model == "claude-opus-5-5":
+    if source == "none" and model.endswith("claude-opus-5-5"):
         options["drop_params"] = True
     if source in ("top", "none"):
         options["output_config"] = {"effort": "low"}
@@ -11354,7 +11357,13 @@ async def test_structured_chat_output_on_the_wire(respx_mock, monkeypatch, endpo
     }
     if source == "reasoning":
         assert body["thinking"] == thinking
-    assert "structured-outputs-2025-09-25" in request.headers["anthropic-beta"]
+    betas = request.headers["anthropic-beta"].split(",")
+    if model.startswith("xinyuanzhi-bedrock-"):
+        assert "structured-outputs-2025-11-13" in betas
+        assert "structured-outputs-2025-09-25" not in betas
+        assert "tools" not in body
+    else:
+        assert "structured-outputs-2025-09-25" in betas
 
 
 @pytest.mark.parametrize("reverse", [False, True])

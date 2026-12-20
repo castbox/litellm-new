@@ -582,6 +582,9 @@ REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT: Final[dict[str, str]] = {
 }
 
 STRUCTURED_OUTPUT_CONFIG_BETA: Final = "structured-outputs-2025-09-25"
+_POLYGATE_BEDROCK_NATIVE_OUTPUT_MODELS: Final = frozenset(
+    {"xinyuanzhi-bedrock-claude-sonnet-5-5", "xinyuanzhi-bedrock-claude-opus-5-5"}
+)
 
 DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING: Final = (
     "Dropping unsupported `output_config` for model=%s "
@@ -751,6 +754,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return self.custom_llm_provider or "anthropic"
 
     def uses_native_structured_output(self, model: str) -> bool:
+        if self._resolved_provider == "anthropic" and model in _POLYGATE_BEDROCK_NATIVE_OUTPUT_MODELS:
+            return True
         return AnthropicConfig._supports_model_capability(
             model, "supports_native_structured_output", self._resolved_provider
         )
@@ -2550,7 +2555,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             )
 
     def update_headers_with_optional_anthropic_beta(
-        self, headers: dict, optional_params: dict, messages: Sequence[object] = ()
+        self, headers: dict, optional_params: dict, messages: Sequence[object] = (), *, model: str | None = None
     ) -> dict:
         """Update headers with optional anthropic beta."""
 
@@ -2576,7 +2581,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             self._ensure_context_management_beta_header(headers, optional_params["context_management"])
         output_config: Final = optional_params.get("output_config")
         if isinstance(output_config, dict) and output_config.get("format") is not None:
-            self._ensure_beta_header(headers, STRUCTURED_OUTPUT_CONFIG_BETA)
+            beta: Final = (
+                ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value
+                if self._resolved_provider == "anthropic" and model in _POLYGATE_BEDROCK_NATIVE_OUTPUT_MODELS
+                else STRUCTURED_OUTPUT_CONFIG_BETA
+            )
+            self._ensure_beta_header(headers, beta)
         elif optional_params.get("output_format") is not None:
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
@@ -2756,6 +2766,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             headers=headers,
             optional_params=dict(with_extra_body_fields(request_params)),
             messages=anthropic_messages,
+            model=model,
         )
 
         ## Auto-strip advisor blocks from history if advisor tool is absent.
