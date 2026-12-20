@@ -4,9 +4,12 @@ A2A Provider Config Manager.
 Manages provider-specific configurations for A2A protocol.
 """
 
-from typing import Optional
-
 from litellm.a2a_protocol.providers.base import BaseA2AProviderConfig
+from litellm.litellm_core_utils.core_helpers import json_contains
+
+
+def is_bedrock_agentcore(custom_llm_provider: object, model: object) -> bool:
+    return custom_llm_provider == "bedrock" and bool(model) and json_contains(model, "agentcore")
 
 
 class A2AProviderConfigManager:
@@ -18,13 +21,15 @@ class A2AProviderConfigManager:
 
     @staticmethod
     def get_provider_config(
-        custom_llm_provider: Optional[str],
-    ) -> Optional[BaseA2AProviderConfig]:
+        custom_llm_provider: object,
+        model: object = None,
+    ) -> BaseA2AProviderConfig | None:
         """
         Get the provider configuration for a given custom_llm_provider.
 
         Args:
             custom_llm_provider: The provider identifier (e.g., "pydantic_ai_agents")
+            model: The model string (used to distinguish sub-providers, e.g. agentcore vs other bedrock)
 
         Returns:
             Provider configuration instance or None if not found
@@ -39,9 +44,23 @@ class A2AProviderConfigManager:
 
             return PydanticAIProviderConfig()
 
-        # Add more providers here as needed
-        # elif custom_llm_provider == "another_provider":
-        #     from litellm.a2a_protocol.providers.another_provider.config import AnotherProviderConfig
-        #     return AnotherProviderConfig()
+        if is_bedrock_agentcore(custom_llm_provider, model):
+            from litellm.a2a_protocol.providers.bedrock_agentcore.config import (
+                BedrockAgentCoreA2AConfig,
+            )
+
+            return BedrockAgentCoreA2AConfig()
+
+        if custom_llm_provider == "langflow":
+            from litellm.a2a_protocol.providers.langflow.config import LangFlowA2AConfig
+
+            return LangFlowA2AConfig()
+
+        if custom_llm_provider == "watsonx_orchestrate":
+            from litellm.a2a_protocol.providers.watsonx_orchestrate.config import (
+                WatsonxOrchestrateA2AConfig,
+            )
+
+            return WatsonxOrchestrateA2AConfig()
 
         return None

@@ -1,5 +1,6 @@
 import traceback
-from typing import Optional
+from collections.abc import Mapping
+from typing import Final
 
 from fastapi import HTTPException
 
@@ -8,6 +9,10 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails._content_utils import (
+    is_text_content_call_type,
+    iter_message_text,
+)
 
 
 class _PROXY_AzureContentSafety(
@@ -15,7 +20,9 @@ class _PROXY_AzureContentSafety(
 ):  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
     # Class variables or attributes
 
-    def __init__(self, endpoint, api_key, thresholds=None):
+    enforces_request_content: bool = True
+
+    def __init__(self, endpoint: object, api_key: str, thresholds=None):
         try:
             from azure.ai.contentsafety.aio import ContentSafetyClient
             from azure.ai.contentsafety.models import (
@@ -38,12 +45,10 @@ class _PROXY_AzureContentSafety(
 
         self.thresholds = self._configure_thresholds(thresholds)
 
-        self.client = ContentSafetyClient(
-            self.endpoint, AzureKeyCredential(self.api_key)
-        )
+        self.client = ContentSafetyClient(self.endpoint, AzureKeyCredential(self.api_key))
 
     def _configure_thresholds(self, thresholds=None):
-        default_thresholds = {
+        default_thresholds: Final = {
             self.text_category.HATE: 4,
             self.text_category.SELF_HARM: 4,
             self.text_category.SEXUAL: 4,
@@ -60,11 +65,9 @@ class _PROXY_AzureContentSafety(
         return thresholds
 
     def _compute_result(self, response):
-        result = {}
+        result: Final = {}
 
-        category_severity = {
-            item.category: item.severity for item in response.categories_analysis
-        }
+        category_severity: Final = {item.category: item.severity for item in response.categories_analysis}
         for category in self.text_category:
             severity = category_severity.get(category)
             if severity is not None:
@@ -75,26 +78,24 @@ class _PROXY_AzureContentSafety(
 
         return result
 
-    async def test_violation(self, content: str, source: Optional[str] = None):
+    async def test_violation(self, content: str, source: str | None = None) -> None:
         verbose_proxy_logger.debug("Testing Azure Content-Safety for: %s", content)
 
         # Construct a request
-        request = self.analyze_text_options(
+        request: Final = self.analyze_text_options(
             text=content,
             output_type=self.analyze_text_output_type.EIGHT_SEVERITY_LEVELS,
         )
 
         # Analyze text
         try:
-            response = await self.client.analyze_text(request)
+            response: Final = await self.client.analyze_text(request)
         except self.azure_http_error:
-            verbose_proxy_logger.debug(
-                "Error in Azure Content-Safety: %s", traceback.format_exc()
-            )
+            verbose_proxy_logger.debug("Error in Azure Content-Safety: %s", traceback.format_exc())
             verbose_proxy_logger.debug(traceback.format_exc())
             raise
 
-        result = self._compute_result(response)
+        result: Final = self._compute_result(response)
         verbose_proxy_logger.debug("Azure Content-Safety Result: %s", result)
 
         for key, value in result.items():
@@ -113,44 +114,48 @@ class _PROXY_AzureContentSafety(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: Mapping[str, object],
         call_type: str,  # "completion", "embeddings", "image_generation", "moderation"
-    ):
+    ) -> None:
         verbose_proxy_logger.debug("Inside Azure Content-Safety Pre-Call Hook")
         try:
-            if call_type == "completion" and "messages" in data:
-                for m in data["messages"]:
-                    if "content" in m and isinstance(m["content"], str):
-                        await self.test_violation(content=m["content"], source="input")
+            if is_text_content_call_type(call_type):
+                for text in iter_message_text(data):
+                    await self.test_violation(content=text, source="input")
 
         except HTTPException as e:
             raise e
         except Exception as e:
             verbose_proxy_logger.error(
-                "litellm.proxy.hooks.azure_content_safety.py::async_pre_call_hook(): Exception occured - {}".format(
-                    str(e)
-                )
+                "litellm.proxy.hooks.azure_content_safety.py::async_pre_call_hook(): Exception occured - %s", e
             )
             verbose_proxy_logger.debug(traceback.format_exc())
 
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        response,
-    ):
+        response: object,
+    ) -> None:
         verbose_proxy_logger.debug("Inside Azure Content-Safety Post-Call Hook")
-        if isinstance(response, litellm.ModelResponse) and isinstance(
-            response.choices[0], litellm.utils.Choices
-        ):
-            await self.test_violation(
-                content=response.choices[0].message.content or "", source="output"
-            )
+        if not isinstance(response, litellm.ModelResponse):
+            return
 
-    # async def async_post_call_streaming_hook(
-    #    self,
-    #    user_api_key_dict: UserAPIKeyAuth,
-    #    response: str,
-    # ):
-    #    verbose_proxy_logger.debug("Inside Azure Content-Safety Call-Stream Hook")
-    #    await self.test_violation(content=response, source="output")
+        for choice in response.choices:
+            if not isinstance(choice, litellm.utils.Choices):
+                continue
+            message = getattr(choice, "message", None)
+            content = getattr(message, "content", None)
+            if isinstance(content, str):
+                await self.test_violation(content=content, source="output")
+
+
+PROXY_AzureContentSafety: Final = _PROXY_AzureContentSafety
+
+# async def async_post_call_streaming_hook(
+#    self,
+#    user_api_key_dict: UserAPIKeyAuth,
+#    response: str,
+# ):
+#    verbose_proxy_logger.debug("Inside Azure Content-Safety Call-Stream Hook")
+#    await self.test_violation(content=response, source="output")

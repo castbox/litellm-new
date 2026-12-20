@@ -22,7 +22,6 @@ from litellm.litellm_core_utils.core_helpers import (
     _get_parent_otel_span_from_kwargs,
     get_litellm_metadata_from_kwargs,
 )
-from litellm.router_utils.cooldown_cache import CooldownCache
 from litellm.router_utils.cooldown_handlers import _get_cooldown_deployments
 from litellm.router_utils.handle_error import async_raise_no_deployment_exception
 from litellm.types.router import CustomRoutingStrategyBase, RouterRateLimitError
@@ -624,18 +623,7 @@ class CostLatencyBalancedRouting(CustomRoutingStrategyBase):
         request_kwargs = request_kwargs or {}
         parent_otel_span = _get_parent_otel_span_from_kwargs(request_kwargs)
 
-        pre_routing_hook_response = await self.router.async_pre_routing_hook(
-            model=model,
-            request_kwargs=request_kwargs,
-            messages=messages,
-            input=input,
-            specific_deployment=specific_deployment,
-        )
-        if pre_routing_hook_response is not None:
-            model = pre_routing_hook_response.model
-            messages = pre_routing_hook_response.messages
-
-        healthy_deployments = await self.router.async_get_healthy_deployments(
+        healthy_deployments = await self.router.select(kind="healthy",
             model=model,
             request_kwargs=request_kwargs,
             messages=messages,
@@ -677,34 +665,15 @@ class CostLatencyBalancedRouting(CustomRoutingStrategyBase):
         specific_deployment: Optional[bool] = False,
         request_kwargs: Optional[Dict] = None,
     ):
-        model, healthy_deployments = self.router._common_checks_available_deployment(
-            model=model,
-            messages=messages,
-            input=input,
-            specific_deployment=specific_deployment,
-            request_kwargs=request_kwargs,
-        )
-
-        if isinstance(healthy_deployments, dict):
-            return healthy_deployments
+        from litellm.litellm_core_utils.asyncify import run_async_function
 
         parent_otel_span = _get_parent_otel_span_from_kwargs(request_kwargs)
-        cooldown_deployments = _get_cooldown_deployments(
-            litellm_router_instance=self.router,
-            parent_otel_span=parent_otel_span,
+        healthy_deployments = run_async_function(
+            self.router.select, model=model, kind="healthy", messages=messages, input=input,
+            specific_deployment=specific_deployment, request_kwargs=request_kwargs,
         )
-        healthy_deployments = self.router._filter_cooldown_deployments(
-            healthy_deployments=healthy_deployments,
-            cooldown_deployments=cooldown_deployments,
-        )
-
-        if self.router.enable_pre_call_checks and messages is not None:
-            healthy_deployments = self.router._pre_call_checks(
-                model=model,
-                healthy_deployments=healthy_deployments,
-                messages=messages,
-                request_kwargs=request_kwargs,
-            )
+        if isinstance(healthy_deployments, dict):
+            return healthy_deployments
 
         if len(healthy_deployments) == 0:
             model_ids = self.router.get_model_ids(model_name=model)
@@ -1168,11 +1137,7 @@ class CostLatencyBalancedRouting(CustomRoutingStrategyBase):
         if int(state.get("consecutive_abnormal_windows", 0)) < self.routing_config.abnormal_consecutive_windows:
             return False
 
-        cooldown_key = CooldownCache.get_cooldown_cache_key(model_id)
-        cooldown_state = self.router.cache.get_cache(key=cooldown_key, local_only=True)
-        if cooldown_state is not None:
-            return False
-        return True
+        return not self.router.cooldown_cache.get_active_cooldowns([model_id], None)
 
     def _persist_deployment_state(
         self,

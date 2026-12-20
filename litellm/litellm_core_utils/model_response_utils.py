@@ -2,20 +2,43 @@
 Utility functions for ModelResponse and ModelResponseStream objects.
 """
 
-from collections.abc import Sequence
-from typing import Any, Optional
+from collections.abc import Mapping, Sequence
+from typing import Final
+
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.exceptions import APIResponseValidationError
-from litellm.types.utils import Delta, ModelResponseBase, ModelResponseStream
+from litellm.types.utils import Delta, ModelResponseBase, ModelResponseStream, StreamingChoices
 
-CHAT_COMPLETION_IMAGE_BLOCK_TYPES = {"image", "image_url", "input_image"}
-CHAT_COMPLETION_TEXT_BLOCK_TYPES = {"input_text", "output_text", "text"}
+
+class _AttributeView(TypedDict):
+    value: ReadOnly[object]
+
+
+def _attribute_of(source: object, name: str) -> object:
+    attribute: Final[_AttributeView] = {"value": getattr(source, name, None)}
+    return attribute["value"]
+
+
+_OBJECT_SEQUENCE: Final = TypeAdapter(tuple[object, ...])
+_OBJECT_MAPPING: Final = TypeAdapter(Mapping[object, object])
+
+
+def _sequence_of(value: object) -> tuple[object, ...]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return ()
+    return _OBJECT_SEQUENCE.validate_python(value)
+
+
+CHAT_COMPLETION_IMAGE_BLOCK_TYPES: Final = frozenset({"image", "image_url", "input_image"})
+CHAT_COMPLETION_TEXT_BLOCK_TYPES: Final = frozenset({"input_text", "output_text", "text"})
 
 
 def validate_first_chat_completion_response(
-    model_response: Any,
-    model: Optional[str],
-    llm_provider: Optional[str] = None,
+    model_response: object,
+    model: str | None,
+    llm_provider: str | None = None,
 ) -> None:
     """
     Validate that the first chat completion choice contains usable output.
@@ -34,9 +57,9 @@ def validate_first_chat_completion_response(
 
 
 def validate_image_generation_response(
-    image_response: Any,
-    model: Optional[str],
-    llm_provider: Optional[str] = None,
+    image_response: object,
+    model: str | None,
+    llm_provider: str | None = None,
 ) -> None:
     if _image_generation_response_has_output(image_response):
         return
@@ -49,9 +72,9 @@ def validate_image_generation_response(
 
 
 def validate_responses_api_response(
-    responses_api_response: Any,
-    model: Optional[str],
-    llm_provider: Optional[str] = None,
+    responses_api_response: object,
+    model: str | None,
+    llm_provider: str | None = None,
 ) -> None:
     if _responses_api_response_has_output(responses_api_response):
         return
@@ -63,47 +86,53 @@ def validate_responses_api_response(
     )
 
 
-def _first_chat_completion_choice_has_output(model_response: Any) -> bool:
-    first_choice = _get_first_choice(model_response)
+def validate_non_chat_completion_response(response: object, model: str | None, call_type: str) -> None:
+    provider: Final = _get_field(_get_field(response, "_hidden_params"), "custom_llm_provider")
+    llm_provider: Final = provider if isinstance(provider, str) else None
+    match call_type:
+        case "image_generation" | "aimage_generation":
+            validate_image_generation_response(response, model, llm_provider)
+        case "responses" | "aresponses":
+            validate_responses_api_response(response, model, llm_provider)
+        case _:
+            return
+
+
+def _first_chat_completion_choice_has_output(model_response: object) -> bool:
+    first_choice: Final = _get_first_choice(model_response)
     if first_choice is None:
         return False
 
-    message = getattr(first_choice, "message", None)
+    message: Final = _get_field(first_choice, "message")
     if message is None:
         return False
 
     return _chat_completion_message_has_output(message)
 
 
-def _image_generation_response_has_output(image_response: Any) -> bool:
-    data = getattr(image_response, "data", None)
-    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)):
-        return False
-
-    return any(_image_object_has_output(image_object) for image_object in data)
-
-
-def _image_object_has_output(image_object: Any) -> bool:
+def _image_generation_response_has_output(image_response: object) -> bool:
     return any(
-        _has_non_whitespace_text(_get_field(image_object, field_name))
-        for field_name in ("url", "b64_json")
+        _image_object_has_output(image_object) for image_object in _sequence_of(_get_field(image_response, "data"))
     )
 
 
-def _responses_api_response_has_output(responses_api_response: Any) -> bool:
-    status = getattr(responses_api_response, "status", None)
+def _image_object_has_output(image_object: object) -> bool:
+    return any(_has_non_whitespace_text(_get_field(image_object, field_name)) for field_name in ("url", "b64_json"))
+
+
+def _responses_api_response_has_output(responses_api_response: object) -> bool:
+    status: Final = _get_field(responses_api_response, "status")
     if status is not None and status != "completed":
         return True
 
-    output = getattr(responses_api_response, "output", None)
-    if not isinstance(output, Sequence) or isinstance(output, (str, bytes)):
-        return False
+    return any(
+        _responses_api_output_item_has_output(item)
+        for item in _sequence_of(_get_field(responses_api_response, "output"))
+    )
 
-    return any(_responses_api_output_item_has_output(item) for item in output)
 
-
-def _responses_api_output_item_has_output(item: Any) -> bool:
-    item_type = _get_field(item, "type")
+def _responses_api_output_item_has_output(item: object) -> bool:
+    item_type: Final = _get_field(item, "type")
 
     if item_type == "message":
         return _responses_api_message_has_output(item)
@@ -120,23 +149,18 @@ def _responses_api_output_item_has_output(item: Any) -> bool:
     return _has_meaningful_response_output(item)
 
 
-def _responses_api_message_has_output(item: Any) -> bool:
-    content = _get_field(item, "content")
-    if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
-        return False
-
+def _responses_api_message_has_output(item: object) -> bool:
     return any(
-        _responses_api_content_item_has_output(content_item) for content_item in content
+        _responses_api_content_item_has_output(content_item)
+        for content_item in _sequence_of(_get_field(item, "content"))
     )
 
 
-def _responses_api_content_item_has_output(content_item: Any) -> bool:
-    content_type = _get_field(content_item, "type")
+def _responses_api_content_item_has_output(content_item: object) -> bool:
+    content_type: Final = _get_field(content_item, "type")
 
     if content_type in CHAT_COMPLETION_TEXT_BLOCK_TYPES:
-        return _has_non_whitespace_text(
-            _extract_text_value(_get_field(content_item, "text"))
-        )
+        return _has_non_whitespace_text(_extract_text_value(_get_field(content_item, "text")))
 
     if content_type in CHAT_COMPLETION_IMAGE_BLOCK_TYPES:
         return True
@@ -144,14 +168,14 @@ def _responses_api_content_item_has_output(content_item: Any) -> bool:
     return _has_meaningful_response_output(content_item)
 
 
-def _responses_api_reasoning_has_output(item: Any) -> bool:
+def _responses_api_reasoning_has_output(item: object) -> bool:
     for field_name in ("summary", "content", "encrypted_content"):
         if _has_meaningful_response_output(_get_field(item, field_name)):
             return True
     return False
 
 
-def _has_meaningful_response_output(value: Any) -> bool:
+def _has_meaningful_response_output(value: object) -> bool:
     if value is None:
         return False
 
@@ -159,71 +183,71 @@ def _has_meaningful_response_output(value: Any) -> bool:
         return len(value.strip()) > 0
 
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        return any(_has_meaningful_response_output(item) for item in value)
+        return any(_has_meaningful_response_output(item) for item in _OBJECT_SEQUENCE.validate_python(value))
 
     if isinstance(value, dict):
-        return any(_has_meaningful_response_output(item) for item in value.values())
+        return any(_has_meaningful_response_output(item) for item in _OBJECT_MAPPING.validate_python(value).values())
 
     return True
 
 
-def _get_first_choice(model_response: Any) -> Optional[Any]:
-    choices = getattr(model_response, "choices", None)
-    if not isinstance(choices, Sequence) or isinstance(choices, (str, bytes)):
-        return None
-    if len(choices) == 0:
-        return None
-    return choices[0]
+def _get_first_choice(model_response: object) -> object | None:
+    choices: Final = _sequence_of(_get_field(model_response, "choices"))
+    return choices[0] if choices else None
 
 
-def _chat_completion_message_has_output(message: Any) -> bool:
-    content = getattr(message, "content", None)
+def _chat_completion_message_has_output(message: object) -> bool:
+    content: Final = _get_field(message, "content")
 
     if _has_non_whitespace_text(content):
+        return True
+
+    if _has_non_whitespace_text(_get_field(message, "refusal")):
         return True
 
     if _content_blocks_have_output(content):
         return True
 
-    images = getattr(message, "images", None)
+    images: Final = _get_field(message, "images")
     if _has_items(images):
         return True
 
-    if getattr(message, "audio", None) is not None:
+    if _get_field(message, "audio") is not None:
         return True
 
-    if _has_non_whitespace_text(getattr(message, "reasoning_content", None)):
+    if _has_non_whitespace_text(_get_field(message, "reasoning_content")):
         return True
 
-    thinking_blocks = getattr(message, "thinking_blocks", None)
+    thinking_blocks: Final = _get_field(message, "thinking_blocks")
     if _has_items(thinking_blocks):
         return True
 
-    tool_calls = getattr(message, "tool_calls", None)
+    tool_calls: Final = _get_field(message, "tool_calls")
     if _has_items(tool_calls):
         return True
 
-    return getattr(message, "function_call", None) is not None
+    compaction_blocks: Final = _get_field(_get_field(message, "provider_specific_fields"), "compaction_blocks")
+    return _get_field(message, "function_call") is not None or _content_blocks_have_output(compaction_blocks)
 
 
-def _content_blocks_have_output(content: Any) -> bool:
-    if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
-        return False
-
-    for block in content:
+def _content_blocks_have_output(content: object) -> bool:
+    for block in _sequence_of(content):
         if _content_block_has_output(block):
             return True
 
     return False
 
 
-def _content_block_has_output(block: Any) -> bool:
+def _content_block_has_output(block: object) -> bool:
     if _has_non_whitespace_text(block):
         return True
 
-    block_type = _get_field(block, "type")
+    block_type: Final = _get_field(block, "type")
     if block_type in CHAT_COMPLETION_IMAGE_BLOCK_TYPES:
         return True
+
+    if block_type == "compaction":
+        return _has_non_whitespace_text(_get_field(block, "content"))
 
     if block_type in CHAT_COMPLETION_TEXT_BLOCK_TYPES and _has_non_whitespace_text(
         _extract_text_value(_get_field(block, "text"))
@@ -236,30 +260,31 @@ def _content_block_has_output(block: Any) -> bool:
     return any(_get_field(block, field_name) is not None for field_name in ("image", "image_url"))
 
 
-def _extract_text_value(text_value: Any) -> Optional[str]:
+def _extract_text_value(text_value: object) -> str | None:
     if isinstance(text_value, str):
         return text_value
 
     if isinstance(text_value, dict):
-        nested_text = text_value.get("text") or text_value.get("value")
+        text_mapping: Final = _OBJECT_MAPPING.validate_python(text_value)
+        nested_text: Final = text_mapping.get("text") or text_mapping.get("value")
         return nested_text if isinstance(nested_text, str) else None
 
-    nested_text = getattr(text_value, "text", None)
-    return nested_text if isinstance(nested_text, str) else None
+    attribute_text: Final = _get_field(text_value, "text")
+    return attribute_text if isinstance(attribute_text, str) else None
 
 
-def _get_field(value: Any, field_name: str) -> Any:
+def _get_field(value: object, field_name: str) -> object:
     if isinstance(value, dict):
-        return value.get(field_name)
-    return getattr(value, field_name, None)
+        return _OBJECT_MAPPING.validate_python(value).get(field_name)
+    return _attribute_of(value, field_name)
 
 
-def _has_non_whitespace_text(value: Any) -> bool:
+def _has_non_whitespace_text(value: object) -> bool:
     return isinstance(value, str) and len(value.strip()) > 0
 
 
-def _has_items(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and len(value) > 0
+def _has_items(value: object) -> bool:
+    return bool(_sequence_of(value))
 
 
 def is_model_response_stream_empty(model_response: ModelResponseStream) -> bool:
@@ -280,7 +305,7 @@ def is_model_response_stream_empty(model_response: ModelResponseStream) -> bool:
     """
     # Fields that are always set in ModelResponseBase and should be ignored
     # These are structural fields that don't indicate content
-    BASE_FIELDS = ModelResponseBase.model_fields.keys()
+    BASE_FIELDS: Final = ModelResponseBase.model_fields.keys()
 
     # Check if usage exists - this indicates meaningful data
     if getattr(model_response, "usage", None) is not None:
@@ -295,14 +320,14 @@ def is_model_response_stream_empty(model_response: ModelResponseStream) -> bool:
         return False
 
     # Check model_extra for dynamically added fields (this is where Pydantic stores them)
-    if hasattr(model_response, "model_extra") and model_response.model_extra:
-        for extra_field_name, extra_field_value in model_response.model_extra.items():
-            if _has_meaningful_content(extra_field_value):
-                return False
+    stream_extra_fields: Final[Mapping[str, object]] = model_response.model_extra or {}
+    for extra_field_value in stream_extra_fields.values():
+        if _has_meaningful_content(extra_field_value):
+            return False
 
     # Check for any non-base fields that are set
     # Access model_fields on the class, not the instance, to avoid Pydantic 2.11+ deprecation warnings
-    for model_response_field in type(model_response).model_fields.keys():
+    for model_response_field in type(model_response).model_fields:
         # Skip base fields that are always set
         if model_response_field in BASE_FIELDS:
             continue
@@ -312,7 +337,7 @@ def is_model_response_stream_empty(model_response: ModelResponseStream) -> bool:
             continue
 
         # Check if any other field has meaningful content
-        model_response_value = getattr(model_response, model_response_field, None)
+        model_response_value: object = getattr(model_response, model_response_field, None)
         if _has_meaningful_content(model_response_value):
             return False
 
@@ -326,7 +351,7 @@ def is_model_response_stream_empty(model_response: ModelResponseStream) -> bool:
     return True
 
 
-def _has_meaningful_content(value: Any) -> bool:
+def _has_meaningful_content(value: object) -> bool:
     """
     Check if a value contains meaningful content.
 
@@ -357,7 +382,7 @@ def _has_meaningful_content(value: Any) -> bool:
     return True
 
 
-def _is_choice_non_empty(choice: Any) -> bool:
+def _is_choice_non_empty(choice: StreamingChoices) -> bool:
     """
     Deep check if a choice contains any meaningful content.
 
@@ -368,44 +393,40 @@ def _is_choice_non_empty(choice: Any) -> bool:
         bool: True if the choice has meaningful content, False otherwise
     """
     # Check finish_reason
-    if hasattr(choice, "finish_reason") and choice.finish_reason is not None:
+    if getattr(choice, "finish_reason", None) is not None:
         return True
 
     # Check logprobs
-    if hasattr(choice, "logprobs") and choice.logprobs is not None:
+    if getattr(choice, "logprobs", None) is not None:
         return True
 
     # Check enhancements (if present)
-    if hasattr(choice, "enhancements") and choice.enhancements is not None:
+    if getattr(choice, "enhancements", None) is not None:
         return True
 
     # Deep check delta object
-    if hasattr(choice, "delta") and choice.delta is not None:
-        if _is_delta_non_empty(choice.delta):
-            return True
+    choice_delta: Final[Delta | None] = getattr(choice, "delta", None)
+    if choice_delta is not None and _is_delta_non_empty(choice_delta):
+        return True
 
     # Check model_extra for dynamically added fields on the choice
-    if hasattr(choice, "model_extra") and choice.model_extra:
-        for extra_field_name, extra_field_value in choice.model_extra.items():
-            # Skip certain structural fields that are just default/None placeholders
-            if extra_field_name == "index" and extra_field_value == 0:
-                continue
-            if (
-                extra_field_name in {"finish_reason", "logprobs"}
-                and extra_field_value is None
-            ):
-                continue
-            if extra_field_name == "delta":
-                continue
-            if _has_meaningful_content(extra_field_value):
-                return True
+    choice_extra_fields: Final[Mapping[str, object]] = choice.model_extra or {}
+    for extra_field_name, extra_field_value in choice_extra_fields.items():
+        if extra_field_name == "index" and extra_field_value == 0:
+            continue
+        if extra_field_name in {"finish_reason", "logprobs"} and extra_field_value is None:
+            continue
+        if extra_field_name == "delta":
+            continue
+        if _has_meaningful_content(extra_field_value):
+            return True
 
     # Check for any other non-standard fields on the choice
     for attr_name in dir(choice):
         # Skip private attributes, methods, and known empty fields
         if (
             attr_name.startswith("_")
-            or callable(getattr(choice, attr_name))
+            or callable(_attribute_of(choice, attr_name))
             or attr_name.startswith("model_")
             or attr_name
             in {
@@ -418,8 +439,8 @@ def _is_choice_non_empty(choice: Any) -> bool:
         ):
             continue
 
-        attr_value = getattr(choice, attr_name, None)
-        if _has_meaningful_content(attr_value):
+        choice_attr_value: object = getattr(choice, attr_name, None)
+        if _has_meaningful_content(choice_attr_value):
             return True
 
     return False
@@ -436,24 +457,19 @@ def _is_delta_non_empty(delta: Delta) -> bool:
         bool: True if the delta has meaningful content, False otherwise
     """
     # Check model_extra for dynamically added fields (this is where Pydantic stores them)
-    if hasattr(delta, "model_extra") and delta.model_extra:
-        for extra_field_name, extra_field_value in delta.model_extra.items():
-            # Even structural fields are meaningful if they have actual content
-            if _has_meaningful_content(extra_field_value):
-                return True
+    delta_extra_fields: Final[Mapping[str, object]] = delta.model_extra or {}
+    for extra_field_value in delta_extra_fields.values():
+        if _has_meaningful_content(extra_field_value):
+            return True
 
     # Check all regular attributes of the delta object
     for attr_name in dir(delta):
         # Skip private attributes, methods, and Pydantic-specific fields
-        if (
-            attr_name.startswith("_")
-            or callable(getattr(delta, attr_name))
-            or attr_name.startswith("model_")
-        ):
+        if attr_name.startswith("_") or callable(_attribute_of(delta, attr_name)) or attr_name.startswith("model_"):
             continue
 
-        attr_value = getattr(delta, attr_name, None)
-        if _has_meaningful_content(attr_value):
+        delta_attr_value: object = getattr(delta, attr_name, None)
+        if _has_meaningful_content(delta_attr_value):
             return True
 
     return False

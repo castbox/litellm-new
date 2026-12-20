@@ -1,42 +1,25 @@
-"""
-Translates from OpenAI's `/v1/chat/completions` to FunCloud's `/v1/chat/completions`
-"""
+from collections.abc import Mapping
+from typing import Final
 
-from typing import Optional, Tuple
-
+from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
-
-from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 
 
 class FunCloudChatConfig(OpenAIGPTConfig):
-    def _get_openai_compatible_provider_info(
-        self, api_base: Optional[str], api_key: Optional[str]
-    ) -> Tuple[Optional[str], Optional[str]]:
-        api_base = (
-            api_base
-            or get_secret_str("FUNCLOUD_API_BASE")
-            or "https://funcloud.ai/v1"
-        )  # type: ignore
-        dynamic_api_key = api_key or get_secret_str("FUNCLOUD_API_KEY") or get_secret_str("FUN_API_KEY")
-        return api_base, dynamic_api_key
+    def get_openai_compatible_provider_info(self, api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
+        return (
+            api_base or get_secret_str("FUNCLOUD_API_BASE") or "https://funcloud.ai/v1",
+            api_key or get_secret_str("FUNCLOUD_API_KEY") or get_secret_str("FUN_API_KEY"),
+        )
 
     def get_complete_url(
         self,
-        api_base: Optional[str],
-        api_key: Optional[str],
+        api_base: str | None,
+        api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
-        stream: Optional[bool] = None,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        stream: bool | None = None,
     ) -> str:
-        """
-        If api_base is not provided, use the default FunCloud /chat/completions endpoint.
-        """
-        if not api_base:
-            api_base = "https://funcloud.ai/v1"
-
-        if not api_base.endswith("/chat/completions"):
-            api_base = f"{api_base}/chat/completions"
-
-        return api_base
+        resolved_base: Final = self.get_openai_compatible_provider_info(api_base, api_key)[0].rstrip("/")
+        return resolved_base if resolved_base.endswith("/chat/completions") else f"{resolved_base}/chat/completions"
