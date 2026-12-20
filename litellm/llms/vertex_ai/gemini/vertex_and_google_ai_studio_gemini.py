@@ -3311,7 +3311,7 @@ async def make_call(
             data=data,
             stream=True,
             logging_obj=logging_obj,
-            timeout=timeout,
+            **({} if gemini_client is not None else {"timeout": timeout}),
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
@@ -3335,7 +3335,7 @@ async def make_call(
             data=json.dumps(body),
             stream=True,
             logging_obj=logging_obj,
-            timeout=timeout,
+            **({} if gemini_client is not None else {"timeout": timeout}),
         )
 
     completion_stream: Final = ModelResponseIterator(
@@ -3381,7 +3381,7 @@ def make_sync_call(
         data=data,
         stream=True,
         logging_obj=logging_obj,
-        timeout=timeout,
+        **({} if gemini_client is not None else {"timeout": timeout}),
     )
 
     if response.status_code != 200 and response.status_code != 201:
@@ -3398,7 +3398,7 @@ def make_sync_call(
             data=json.dumps(body),
             stream=True,
             logging_obj=logging_obj,
-            timeout=timeout,
+            **({} if gemini_client is not None else {"timeout": timeout}),
         )
 
     completion_stream: Final = ModelResponseIterator(
@@ -3555,8 +3555,7 @@ class VertexLLM(VertexBase):
             return (await post_with_accepted_thought_signatures_async(request_body, post, log_request))[1]
 
         streaming_response: Final = CustomStreamWrapper(
-            completion_stream=None,
-            make_call=open_with_accepted_signatures,
+            completion_stream=await open_with_accepted_signatures(client=litellm.module_level_aclient),
             model=model,
             custom_llm_provider="vertex_ai_beta",
             logging_obj=logging_obj,
@@ -3839,8 +3838,7 @@ class VertexLLM(VertexBase):
                 return post_with_accepted_thought_signatures_sync(data, post, log_request)[1]
 
             streaming_response: Final = CustomStreamWrapper(
-                completion_stream=None,
-                make_call=open_with_accepted_signatures,
+                completion_stream=iter(open_with_accepted_signatures(client=litellm.module_level_client)),
                 model=model,
                 custom_llm_provider="vertex_ai_beta",
                 logging_obj=logging_obj,

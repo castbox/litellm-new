@@ -2684,7 +2684,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 lambda turns: anthropic_messages_pt(
                     model=model,
                     messages=list(turns),
-                    llm_provider=self._resolved_provider,
+                    llm_provider=(litellm_params or {}).get("custom_llm_provider") or self._resolved_provider,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
                 ),
                 conversation,

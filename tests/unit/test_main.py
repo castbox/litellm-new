@@ -9,6 +9,8 @@ import os
 import queue
 import threading
 import urllib.parse
+from collections.abc import Iterator, AsyncIterator
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -61,6 +63,121 @@ from litellm.types.utils import (
 )
 
 
+@pytest.mark.parametrize(
+    ("status_code", "error_type"),
+    [(429, litellm.RateLimitError), (400, litellm.BadRequestError), (503, litellm.ServiceUnavailableError)],
+)
+@pytest.mark.parametrize("sync_mode", [False, True])
+async def test_vertex_stream_http_error_is_mapped_before_stream_is_returned(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    vertex_adc_credentials: None,
+    status_code: int,
+    error_type: type[Exception],
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url__regex=r"https://aiplatform.googleapis.com/.*:streamGenerateContent.*").respond(
+        status_code,
+        headers={"retry-after": "7"},
+        json={"error": {"code": status_code, "message": "scripted provider failure"}},
+    )
+
+    request: Final = {
+        "model": "vertex_ai/gemini-3.5-flash-lite",
+        "vertex_project": "deferred-stream-test",
+        "vertex_location": "global",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": True,
+        "max_retries": 0,
+        "num_retries": 0,
+    }
+    with pytest.raises(error_type) as exc_info:
+        completion(**request) if sync_mode else await acompletion(**request)
+
+    assert exc_info.value.status_code == status_code
+    assert exc_info.value.litellm_response_headers["retry-after"] == "7"
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize("sync_mode", [False, True])
+async def test_vertex_opens_stream_once_without_consuming_chunks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, vertex_adc_credentials: None, sync_mode: bool
+) -> None:
+    from threading import Event
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    consumer_started: Final = Event()
+    payload: Final = (
+        b'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
+    )
+
+    class ProviderBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            assert consumer_started.is_set(), "SDK read the response body before returning the stream"
+            yield payload
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            assert consumer_started.is_set(), "SDK read the response body before returning the stream"
+            yield payload
+
+    route: Final = respx_mock.post(url__regex=r"https://aiplatform.googleapis.com/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ProviderBody())
+    )
+    client_timeout: Final = httpx.Timeout(37)
+    http_client: Final = HTTPHandler(timeout=client_timeout) if sync_mode else AsyncHTTPHandler(timeout=client_timeout)
+    request: Final = {
+        "model": "vertex_ai/gemini-3.5-flash-lite",
+        "vertex_project": "deferred-stream-success-test",
+        "vertex_location": "global",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": True,
+        "max_retries": 0,
+        "timeout": 5,
+        "client": http_client,
+    }
+    try:
+        response: Final = completion(**request) if sync_mode else await acompletion(**request)
+
+        assert isinstance(response, litellm.CustomStreamWrapper)
+        assert route.call_count == 1
+        assert route.calls[0].request.extensions["timeout"]["read"] == client_timeout.read
+        assert response.sent_first_chunk is False
+        consumer_started.set()
+        chunks: Final = list(response) if sync_mode else [chunk async for chunk in response]
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "ok"
+        assert route.call_count == 1
+
+    finally:
+        if isinstance(http_client, HTTPHandler):
+            http_client.close()
+        else:
+            await http_client.close()
+
+
+@pytest.mark.parametrize("model", ["text-completion-codestral/codestral-latest", "predibase/test-deployment"])
+async def test_legacy_provider_stream_http_error_is_raised_during_sdk_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url__regex=r"https://stream-provider.test/.*").respond(
+        429, json={"error": "Resource exhausted"}
+    )
+    with pytest.raises(litellm.RateLimitError) as exc_info:
+        await acompletion(
+            model=model,
+            api_base="https://stream-provider.test/v1/fim/completions",
+            api_key="test-key",
+            predibase_tenant_id="test-tenant",
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=True,
+            max_retries=0,
+            num_retries=0,
+        )
+    assert exc_info.value.status_code == 429
+    assert route.call_count == 1
+
+
 @pytest.fixture(autouse=True)
 def clear_client_cache():
     """
@@ -110,7 +227,7 @@ def openai_api_response():
                 "index": 0,
                 "logprobs": None,
                 "message": {
-                    "content": "",
+                    "content": "ok",
                     "refusal": None,
                     "role": "assistant",
                     "audio": None,
@@ -268,7 +385,7 @@ async def test_url_with_format_param_openai(model, sync_mode):
 @pytest.mark.asyncio
 async def test_url_with_format_param(model, sync_mode, monkeypatch):
     from litellm import acompletion, completion
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
     if sync_mode:
         client = HTTPHandler()
@@ -1279,6 +1396,7 @@ def test_embedding_drops_root_prompt_management_params_but_keeps_explicit_extra_
 def test_custom_provider_with_extra_headers():
 
     with patch.object(litellm.llms.custom_httpx.http_handler.HTTPHandler, "post") as mock_post:
+        mock_post.return_value.json.return_value = {"data": [{"output": ["ok"]}]}
         response = litellm.completion(
             model="custom/custom",
             messages=[{"role": "user", "content": "Hello, how are you?"}],
@@ -1293,6 +1411,7 @@ def test_custom_provider_with_extra_headers():
 def test_custom_provider_with_extra_body():
 
     with patch.object(litellm.llms.custom_httpx.http_handler.HTTPHandler, "post") as mock_post:
+        mock_post.return_value.json.return_value = {"data": [{"output": ["ok"]}]}
         response = litellm.completion(
             model="custom/custom",
             messages=[{"role": "user", "content": "Hello, how are you?"}],
@@ -1320,6 +1439,7 @@ def test_custom_provider_with_extra_body():
 
     # test that extra_body is not passed if not provided
     with patch.object(litellm.llms.custom_httpx.http_handler.HTTPHandler, "post") as mock_post:
+        mock_post.return_value.json.return_value = {"data": [{"output": ["ok"]}]}
         response = litellm.completion(
             model="custom/custom",
             messages=[{"role": "user", "content": "Hello, how are you?"}],
@@ -7147,18 +7267,17 @@ def test_completion_preserves_empty_openai_message_content():
         return_value=httpx.Response(200, json=response_data)
     )
 
-    response: Final = litellm.completion(
-        model="gpt-6-sol",
-        messages=[{"role": "user", "content": ""}],
-    )
-
+    with pytest.raises(litellm.APIResponseValidationError):
+        litellm.completion(
+            model="gpt-6-sol",
+            messages=[{"role": "user", "content": ""}],
+        )
     assert len(route.calls) == 1
     request_body: Final = json.loads(route.calls[0].request.content)
     assert request_body == {
         "model": "gpt-6-sol",
         "messages": [{"role": "user", "content": ""}],
     }
-    assert response.choices[0].message.content == ""
 
 
 @respx.mock

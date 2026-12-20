@@ -3204,13 +3204,6 @@ class Router:
                         llm_provider="",
                     )
 
-            if (
-                isinstance(response, CustomStreamWrapper)
-                and response.completion_stream is None
-                and response.make_call is not None
-            ):
-                response.fetch_sync_stream()
-
             # Wrap streaming responses so MidStreamFallbackError (raised
             # during iteration) triggers the Router's fallback chain.
             if isinstance(response, CustomStreamWrapper):
@@ -8997,6 +8990,8 @@ class Router:
             if status_code not in (401, 403):
                 raise error
 
+        if isinstance(error, litellm.APIResponseValidationError) and regular_fallbacks:
+            raise error
         if isinstance(error, litellm.NotFoundError):
             raise error
         # Error we should only retry if there are other deployments
