@@ -968,7 +968,7 @@ def test_vertex_ai_native_response_format_reaches_vertex_as_output_config_format
     )
 
     assert "output_format" not in request
-    assert request["output_config"]["format"] == optional_params["output_format"]
+    assert request["output_config"]["format"] == optional_params["output_config"]["format"]
     assert request["output_config"]["format"]["schema"]["properties"] == schema["properties"]
     assert request["output_config"]["effort"] == optional_params["output_config"]["effort"]
     assert "tool_choice" not in request
@@ -977,7 +977,7 @@ def test_vertex_ai_native_response_format_reaches_vertex_as_output_config_format
 def test_vertex_ai_fable_5_1_response_format_uses_native_output_format(local_model_cost_map):
     """Regression: Fable 5.1 rejects forced tool use, so the vertex map entry
     advertises native structured output and ``response_format`` must map to
-    ``output_format`` instead of the tool-based path's forced tool_choice."""
+    ``output_config.format`` instead of the tool-based path's forced tool_choice."""
     config = VertexAIAnthropicConfig()
     response_format = {
         "type": "json_schema",
@@ -994,7 +994,7 @@ def test_vertex_ai_fable_5_1_response_format_uses_native_output_format(local_mod
         drop_params=False,
     )
 
-    assert "output_format" in result_params
+    assert result_params["output_config"]["format"]["type"] == "json_schema"
     assert "tool_choice" not in result_params
     assert "tools" not in result_params
 

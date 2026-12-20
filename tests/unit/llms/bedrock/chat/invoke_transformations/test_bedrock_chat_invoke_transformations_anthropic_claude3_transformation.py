@@ -578,7 +578,7 @@ def test_bedrock_native_output_key_applies_only_when_thinking_is_requested(
 
     result = _invoke_params_for_schema(model, schema, thinking_params)
 
-    assert ("output_format" in result) is native
+    assert ("format" in result.get("output_config", {})) is native
     assert ("tools" in result) is not native
 
 
@@ -638,7 +638,7 @@ def test_model_native_on_every_request_sends_every_schema_natively_without_the_j
 
     result: Final = _invoke_params_for_schema(model, schema, request_params)
 
-    assert result["output_format"]["type"] == "json_schema"
+    assert result["output_config"]["format"]["type"] == "json_schema"
     assert "json_tool_call" not in [tool["name"] for tool in result.get("tools", [])]
 
 
@@ -648,7 +648,7 @@ def test_definitions_ref_reaches_a_model_native_on_every_request_inlined(set_nat
 
     result: Final = _invoke_params_for_schema(model, DEFINITIONS_REF_SCHEMA, {})
 
-    sent: Final = result["output_format"]["schema"]
+    sent: Final = result["output_config"]["format"]["schema"]
     assert sent["properties"]["home"]["properties"]["city"] == {"type": "string"}
     assert "$ref" not in json.dumps(sent)
 
@@ -664,7 +664,7 @@ def test_open_object_schema_stays_native_beside_the_callers_tools_on_a_model_nat
 
     assert "tool_choice" not in result
     assert [tool["name"] for tool in result["tools"]] == ["lookup"]
-    assert result["output_format"]["schema"]["properties"]["counts"]["additionalProperties"] is False
+    assert result["output_config"]["format"]["schema"]["properties"]["counts"]["additionalProperties"] is False
 
 
 def test_open_object_schema_keeps_the_json_tool_beside_the_callers_tools_on_an_opt_in_model(
@@ -689,8 +689,8 @@ def test_closed_schema_goes_native_on_either_native_key(set_native_structured_ou
 
     result = _invoke_params_for_schema(model, schema)
 
-    assert result["output_format"]["schema"]["properties"]["age"]["type"] == "integer"
-    assert "minimum" not in result["output_format"]["schema"]["properties"]["age"]
+    assert result["output_config"]["format"]["schema"]["properties"]["age"]["type"] == "integer"
+    assert "minimum" not in result["output_config"]["format"]["schema"]["properties"]["age"]
     assert "tools" not in result
 
 
@@ -715,7 +715,7 @@ def test_shared_defs_reach_native_output_once_instead_of_inlined_per_use_on_an_o
 
     result = _invoke_params_for_schema(model, schema)
 
-    sent = result["output_format"]["schema"]
+    sent = result["output_config"]["format"]["schema"]
     assert sent["properties"]["buyer"] == party_ref
     assert json.dumps(sent).count('"anyOf"') == 1
     assert "tools" not in result
@@ -752,7 +752,7 @@ def test_nested_pydantic_response_format_reaches_native_output_with_refs_that_re
         drop_params=False,
     )
 
-    sent: Final = result["output_format"]["schema"]
+    sent: Final = result["output_config"]["format"]["schema"]
     item_ref: Final = sent["properties"]["relabels"]["items"]["$ref"]
     assert item_ref.removeprefix("#/$defs/") in sent["$defs"]
     assert "tools" not in result

@@ -253,13 +253,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         headers: dict,
     ) -> dict:
         filtered_params = {k: v for k, v in optional_params.items() if k not in self.aws_authentication_params}
-        output_config: Final = filtered_params.get("output_config")
-        if isinstance(output_config, dict):
-            filtered_params["output_config"] = dict(output_config)
-            normalize_bedrock_opus_output_config_effort(
-                model=model,
-                output_config=filtered_params["output_config"],
-            )
+        output_config: Final = self.take_output_config(filtered_params)
+        if output_config:
+            normalize_bedrock_opus_output_config_effort(model=model, output_config=output_config)
+            filtered_params["output_config"] = output_config
         filtered_params = self._normalize_bedrock_tool_search_tools(filtered_params)
 
         anthropic_request: Final = AnthropicConfig.transform_request(

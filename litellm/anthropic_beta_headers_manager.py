@@ -402,6 +402,8 @@ def update_request_with_filtered_beta(
     headers: dict,
     request_data: dict,
     provider: str,
+    *,
+    keep: frozenset[str] = frozenset(),
 ) -> tuple[dict, dict]:
     """
     Update both headers and request body beta fields based on provider support.
@@ -415,7 +417,7 @@ def update_request_with_filtered_beta(
     Returns:
         Tuple of (updated headers, updated request_data)
     """
-    headers = update_headers_with_filtered_beta(headers=headers, provider=provider)
+    headers = update_headers_with_filtered_beta(headers=headers, provider=provider, keep=keep)
 
     existing_body_betas: Final = request_data.get("anthropic_beta")
     if not existing_body_betas:

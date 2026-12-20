@@ -82,6 +82,7 @@ from ..common_utils import (
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    STRUCTURED_OUTPUT_CONFIG_BETA,
     AnthropicConfig,
     JsonModeRequest,
     with_extra_body_fields,
@@ -594,10 +595,14 @@ class AnthropicChatCompletion(BaseLLM):
             The pair stays mutable because the streaming path rewrites it in
             place (`data["stream"] = True`) before sending.
             """
+            output_config = request_data.get("output_config")
             request_headers, data = update_request_with_filtered_beta(
                 headers=prepared_headers,
                 request_data=request_data,
                 provider=custom_llm_provider,
+                keep=frozenset({STRUCTURED_OUTPUT_CONFIG_BETA})
+                if custom_llm_provider == "anthropic" and isinstance(output_config, dict) and "format" in output_config
+                else frozenset(),
             )
             logging_obj.pre_call(
                 input=messages,
@@ -621,7 +626,7 @@ class AnthropicChatCompletion(BaseLLM):
                         messages=messages,
                         optional_params=transform_params,
                         litellm_params=litellm_params,
-                        headers=headers,
+                        headers=prepared_headers,
                     )
                 ),
             )
@@ -763,7 +768,7 @@ class AnthropicChatCompletion(BaseLLM):
                     messages=messages,
                     optional_params=transform_params,
                     litellm_params=litellm_params,
-                    headers=headers,
+                    headers=prepared_headers,
                 )
             ),
         )

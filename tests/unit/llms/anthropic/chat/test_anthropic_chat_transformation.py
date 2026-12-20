@@ -1312,7 +1312,7 @@ def test_anthropic_structured_output_beta_header():
 def test_opus_uses_native_structured_output(model_name):
     """
     Test that supported Opus models use native Anthropic structured outputs
-    (output_format) rather than the tool-based workaround.
+    (output_config.format) rather than the tool-based workaround.
     """
     config = AnthropicConfig()
 
@@ -1339,9 +1339,8 @@ def test_opus_uses_native_structured_output(model_name):
         drop_params=False,
     )
 
-    # Should use output_format (native structured outputs)
-    assert "output_format" in optional_params
-    assert optional_params["output_format"]["type"] == "json_schema"
+    assert "output_format" not in optional_params
+    assert optional_params["output_config"]["format"]["type"] == "json_schema"
 
     # Should NOT create a tool-based workaround
     assert "tools" not in optional_params
@@ -1376,7 +1375,7 @@ def test_every_field_shape_keeps_native_output_on_a_native_structured_output_mod
         drop_params=False,
     )
 
-    assert "output_format" in optional_params
+    assert optional_params["output_config"]["format"]["type"] == "json_schema"
     assert "tools" not in optional_params
 
 
@@ -1416,7 +1415,7 @@ def test_dict_fields_keep_native_output_when_the_json_tool_would_not_be_forced(m
         drop_params=False,
     )
 
-    assert "output_format" in optional_params
+    assert optional_params["output_config"]["format"]["type"] == "json_schema"
     assert "json_tool_call" not in [tool["name"] for tool in optional_params.get("tools", [])]
 
 def test_native_structured_output_uses_bundled_capability_when_remote_map_lags(
@@ -1452,7 +1451,7 @@ def test_native_structured_output_uses_bundled_capability_when_remote_map_lags(
     finally:
         litellm.get_model_info.cache_clear()
 
-    assert "output_format" in optional_params
+    assert optional_params["output_config"]["format"]["type"] == "json_schema"
     assert "tools" not in optional_params
 
 
@@ -2135,7 +2134,7 @@ def test_output_config_format_preservation_and_beta_header():
 
     assert result["output_config"]["format"] == output_format
     assert result["output_config"]["effort"] == "xhigh"
-    assert "structured-outputs-2025-11-13" in headers["anthropic-beta"]
+    assert "structured-outputs-2025-09-25" in headers["anthropic-beta"]
 
 
 def test_effort_beta_header_injection():
@@ -11304,3 +11303,155 @@ def test_transform_request_drops_clear_thinking_edit_for_disabled_thinking_only_
 
     assert result.get("thinking") == thinking
     assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize("source", ["reasoning", "top", "extra", "none", "schema"])
+async def test_structured_chat_output_on_the_wire(respx_mock, monkeypatch, endpoint, model, source):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route = respx_mock.post("https://polygate.test/v1/messages").respond(
+        json=_anthropic_message_body([{"type": "text", "text": '{"answer":"ok"}'}], "end_turn")
+    )
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    thinking = {"type": "adaptive", "display": "omitted"}
+    options = {"model": f"anthropic/{model}", "api_key": "test", "api_base": "https://polygate.test/v1/messages"}
+    if source in ("reasoning", "none"):
+        effort = "low" if source == "reasoning" else "none"
+        if endpoint == "chat":
+            options["reasoning_effort"] = effort
+        else:
+            options["reasoning"] = {"effort": effort}
+        if source == "reasoning":
+            options["thinking"] = thinking
+    if source == "none" and model == "claude-opus-5-5":
+        options["drop_params"] = True
+    if source in ("top", "none"):
+        options["output_config"] = {"effort": "low"}
+    if source == "extra":
+        options["extra_body"] = {"output_config": {"effort": "low"}}
+    named = {"name": "answer", "schema": schema}
+    if endpoint == "chat":
+        await litellm.acompletion(
+            **options,
+            messages=[{"role": "user", "content": "hi"}],
+            response_format={"type": "json_schema", "json_schema": named},
+        )
+    else:
+        await litellm.aresponses(**options, input="hi", text={"format": {"type": "json_schema", **named}})
+
+    request = route.calls.last.request
+    body = json.loads(request.content)
+    assert "output_format" not in body
+    assert body["output_config"] == {
+        "format": {"type": "json_schema", "schema": schema},
+        **({"effort": "low"} if source not in ("none", "schema") else {}),
+    }
+    if source == "reasoning":
+        assert body["thinking"] == thinking
+    assert "structured-outputs-2025-09-25" in request.headers["anthropic-beta"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("source", ["top", "extra"])
+def test_output_config_explicit_effort_wins_in_either_order(reverse, source):
+    config = AnthropicConfig()
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    explicit = {"output_config": {"effort": "low"}}
+    params = {
+        "response_format": {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}},
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "reasoning_effort": "high",
+        **(explicit if source == "top" else {"extra_body": explicit}),
+    }
+    mapped = config.map_openai_params(
+        non_default_params=dict(reversed(params.items())) if reverse else params,
+        optional_params={},
+        model="claude-opus-5-5",
+        drop_params=False,
+    )
+    assert mapped["output_config"] == {"format": {"type": "json_schema", "schema": schema}, "effort": "low"}
+    assert mapped["thinking"] == {"type": "adaptive", "display": "omitted"}
+    assert explicit == {"output_config": {"effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [(AmazonAnthropicClaudeConfig(), "us.anthropic.claude-sonnet-4-6"), (VertexAIAnthropicConfig(), "claude-opus-5-5")],
+)
+def test_partner_native_schema_survives_effort_mapping(config, model):
+    schema = {"type": "object", "properties": {"result": {"type": "string"}}, "additionalProperties": False}
+    params = config.map_openai_params(
+        non_default_params={
+            "response_format": {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}},
+            "reasoning_effort": "low",
+        },
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    body = config.transform_request(
+        model=model, messages=[{"role": "user", "content": "hi"}], optional_params=params, litellm_params={}, headers={}
+    )
+    assert "output_format" not in body
+    assert body["output_config"]["effort"] == "low"
+    assert body["output_config"]["format"]["schema"]["properties"] == schema["properties"]
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+async def test_drop_unsupported_effort_keeps_explicit_schema_on_the_wire(respx_mock, monkeypatch, endpoint):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        json=_anthropic_message_body([{"type": "text", "text": "{}"}], "end_turn")
+    )
+    fmt = {"type": "json_schema", "schema": {"type": "object", "properties": {}, "additionalProperties": False}}
+    params = {
+        "model": "anthropic/claude-sonnet-4-5-20250929",
+        "api_key": "test",
+        "output_config": {"format": fmt},
+        "extra_body": {"output_config": {"effort": "low"}},
+        "drop_params": True,
+    }
+    if endpoint == "chat":
+        await litellm.acompletion(**params, messages=[{"role": "user", "content": "hi"}])
+    else:
+        await litellm.aresponses(**params, input="hi")
+    request = route.calls.last.request
+    assert json.loads(request.content)["output_config"] == {"format": fmt}
+    assert "structured-outputs-2025-09-25" in request.headers["anthropic-beta"]
+    assert params["extra_body"] == {"output_config": {"effort": "low"}}
+
+
+@pytest.mark.parametrize("thinking", [{"reasoning_effort": "none"}, {"thinking": {"type": "disabled"}}])
+def test_disabling_thinking_removes_only_effort(thinking):
+    config = AnthropicConfig()
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    original = {"effort": "high", "other": "kept"}
+    mapped = config.map_openai_params(
+        non_default_params={
+            **thinking,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}},
+        },
+        optional_params={"output_config": original},
+        model="claude-opus-4-8",
+        drop_params=False,
+    )
+    assert mapped["output_config"] == {"format": {"type": "json_schema", "schema": schema}, "other": "kept"}
+    assert original == {"effort": "high", "other": "kept"}
+
+
+def test_bedrock_clamps_extra_body_effort_without_losing_schema():
+    fmt = {"type": "json_schema", "schema": {"type": "object", "properties": {}, "additionalProperties": False}}
+    result = AmazonAnthropicClaudeConfig().transform_request(
+        model="anthropic.claude-opus-4-6-v1",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"output_config": {"format": fmt}, "extra_body": {"output_config": {"effort": "xhigh"}}},
+        litellm_params={},
+        headers={},
+    )
+    assert result["output_config"] == {"format": fmt, "effort": "max"}

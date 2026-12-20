@@ -5414,6 +5414,13 @@ def get_optional_params(
     _check_valid_arg(
         supported_params=supported_params or [],
     )
+    if isinstance(provider_config, litellm.AnthropicConfig) or (
+        bedrock_route == "invoke" and "anthropic" in model
+    ):
+        config_fields = litellm.AnthropicConfig.take_output_config(passed_params)
+        if config_fields and not _should_drop_param(k="output_config", additional_drop_params=additional_drop_params):
+            non_default_params["output_config"] = config_fields
+
     ## raise exception if provider doesn't support passed in param
     if custom_llm_provider == "anthropic":
         ## check if unsupported param passed in

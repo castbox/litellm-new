@@ -581,6 +581,8 @@ REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT: Final[dict[str, str]] = {
     "max": "max",
 }
 
+STRUCTURED_OUTPUT_CONFIG_BETA: Final = "structured-outputs-2025-09-25"
+
 DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING: Final = (
     "Dropping unsupported `output_config` for model=%s "
     "(drop_params=True). Effort is only supported on Opus 4.5+, "
@@ -2100,6 +2102,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         return None
 
+    @staticmethod
+    def take_output_config(params: MutableMapping[str, object]) -> dict[str, object]:
+        """Collect explicit fields before provider passthrough can overwrite the mapped config."""
+        top = params.get("output_config")
+        config: dict[str, object] = {}
+        if isinstance(top, dict):
+            config.update(_REQUEST_PARAMS_ADAPTER.validate_python(top))
+            params.pop("output_config")
+        extra = params.get("extra_body")
+        if isinstance(extra, dict) and isinstance(extra.get("output_config"), dict):
+            config.update(_REQUEST_PARAMS_ADAPTER.validate_python(extra["output_config"]))
+            params["extra_body"] = {k: v for k, v in extra.items() if k != "output_config"}
+        return config
+
     def map_openai_params(
         self,
         non_default_params: dict,
@@ -2131,6 +2147,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             Mapping[str, object], request_params
         )
 
+        generated_config: dict[str, object] = {}
+        clear_effort = False
         for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["max_tokens"] = value if isinstance(value, int) else max(1, int(round(value)))
@@ -2176,7 +2194,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 ):
                     _output_format = self.map_response_format_to_anthropic_output_format(value, model)
                     if _output_format is not None:
-                        optional_params["output_format"] = _output_format
+                        if self._model_supports_effort_param(model, self._resolved_provider):
+                            generated_config["format"] = _output_format
+                            optional_params.pop("output_format", None)
+                        else:
+                            optional_params["output_format"] = _output_format
                 else:
                     _tool = self.map_response_format_to_anthropic_tool(value, optional_params, is_thinking_enabled)
                     if _tool is None:
@@ -2256,9 +2278,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 )
                 if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                     optional_params.pop("thinking", None)
-                    optional_params.pop("output_config", None)
+                    clear_effort = True
                 if mapped_thinking is not None:
-                    optional_params["thinking"] = mapped_thinking
+                    requested_thinking = requested_params.get("thinking")
+                    if (
+                        mapped_thinking.get("type") == "adaptive"
+                        and isinstance(requested_thinking, dict)
+                        and requested_thinking.get("type") == "adaptive"
+                    ):
+                        optional_params["thinking"] = requested_thinking
+                    else:
+                        optional_params["thinking"] = mapped_thinking
                     if mapped_thinking.get("type") not in (
                         "disabled",
                         "between_tools",
@@ -2270,7 +2300,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                                 value=effort_value,
                                 llm_provider=self._resolved_provider,
                             )
-                        optional_params["output_config"] = {"effort": mapped_effort}
+                        generated_config["effort"] = mapped_effort
             elif param == "web_search_options" and isinstance(value, dict):
                 hosted_web_search_tool = self.map_web_search_tool(cast(OpenAIWebSearchOptions, value))
                 self._add_tools_to_optional_params(optional_params=optional_params, tools=[hosted_web_search_tool])
@@ -2304,6 +2334,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
             MutableMapping[str, object], optional_params
         )
+        explicit_config = self.take_output_config(dict(requested_params))
+        remove_effort = clear_effort or disables_thinking(mapped_params.get("thinking"))
+        if explicit_config or generated_config or remove_effort:
+            config = self.take_output_config(mapped_params)
+            config.update(generated_config)
+            config.update(explicit_config)
+            if remove_effort:
+                config.pop("effort", None)
+            if config:
+                mapped_params["output_config"] = config
         thinking_changed: Final = mapped_params.get("thinking") != requested_params.get("thinking")
         requested_effort: Final = _requested_effort(requested_params.get("reasoning_effort"))
         client_keeps_edit: Final = (
@@ -2535,9 +2575,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if optional_params.get("context_management") is not None:
             self._ensure_context_management_beta_header(headers, optional_params["context_management"])
         output_config: Final = optional_params.get("output_config")
-        if optional_params.get("output_format") is not None or (
-            isinstance(output_config, dict) and output_config.get("format") is not None
-        ):
+        if isinstance(output_config, dict) and output_config.get("format") is not None:
+            self._ensure_beta_header(headers, STRUCTURED_OUTPUT_CONFIG_BETA)
+        elif optional_params.get("output_format") is not None:
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value)
         if optional_params.get("speed") == "fast":
             self._ensure_beta_header(headers, ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value)
@@ -2702,9 +2742,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             drop_thinking_without_replayed_blocks(translation.cleaned_conversation)
         anthropic_messages = list(translation.messages)
 
-        request_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared transform signature
+        request_params = cast(  # cast-ok: optional_params is the untyped dict of the shared transform signature
             dict[str, object], optional_params
         )
+        extra_fields = request_params.get("extra_body")
+        if isinstance(extra_fields, dict) and isinstance(extra_fields.get("output_config"), dict):
+            request_params = request_params.copy()
+            request_params["output_config"] = self.take_output_config(request_params)
         extra_body: Final = request_extra_body(request_params.get("extra_body"))
         if isinstance(extra_body, AnthropicError):
             raise extra_body
@@ -2816,7 +2860,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             **{key: value for key, value in request_params.items() if key != "extra_body"},
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
         }
-        self._apply_output_config(data=request_body, model=model, optional_params=optional_params)
+        self._apply_output_config(data=request_body, model=model, optional_params=request_params, drop_params=drop_params)
         admitted: Final = admitted_extra_body(
             extra_body,
             request_body,
@@ -2843,7 +2887,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             raise admitted
         return admitted
 
-    def _apply_output_config(self, data: dict, model: str, optional_params: dict) -> None:
+    def _apply_output_config(self, data: dict, model: str, optional_params: dict, drop_params: bool = False) -> None:
         """Validate and apply output_config to the request data.
 
         The ``drop_params`` gate here is an effort gate: ``format`` is a
@@ -2857,7 +2901,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if not output_config or not isinstance(output_config, dict):
             return
         if (
-            litellm.drop_params is True
+            (drop_params or litellm.drop_params is True)
             and any(key != "format" for key in output_config)
             and not self._model_supports_effort_param(model, self._resolved_provider)
         ):
