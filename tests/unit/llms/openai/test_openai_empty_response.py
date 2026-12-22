@@ -957,6 +957,7 @@ class TestEmptyResponseHandling:
     async def test_parse_exception_custom_class_getattribute_never_invoked_and_bounds_8mb(self) -> None:
         openai_chat: Final = OpenAIChatCompletion()
         secret_marker: Final = "MOCKCLASS_SECRET_8MB_987654"
+        short_payload: Final = f"password={secret_marker} short error"
         huge_payload: Final = f"password={secret_marker} " + ("test " * 1_700_000)
 
         class _CustomClassError(Exception):
@@ -965,56 +966,70 @@ class TestEmptyResponseHandling:
                     raise AssertionError("__class__ must not be accessed dynamically")
                 return super().__getattribute__(name)
 
-        mock_raw: Final = MagicMock(spec=LegacyAPIResponse)
-        mock_raw.headers = {"x-request-id": "req_custom_cls", "x-internal-token": "drop-me"}
-        mock_raw.parse.side_effect = _CustomClassError(huge_payload)
-        mock_client: Final = MagicMock()
-        mock_client.post.return_value = mock_raw
-        mock_aclient: Final = MagicMock()
-        mock_aclient.post = AsyncMock(return_value=mock_raw)
+        async def run_sync_and_async(payload: str) -> int:
+            sync_raw: Final = MagicMock(spec=LegacyAPIResponse)
+            sync_raw.headers = {"x-request-id": "req_custom_cls", "x-internal-token": "drop-me"}
+            sync_raw.parse.side_effect = _CustomClassError(payload)
+            sync_client: Final = MagicMock()
+            sync_client.post.return_value = sync_raw
+            sync_logging_obj: Final = MagicMock()
 
-        tracemalloc.start()
-        try:
+            async_raw: Final = MagicMock(spec=LegacyAPIResponse)
+            async_raw.headers = {"x-request-id": "req_custom_cls", "x-internal-token": "drop-me"}
+            async_raw.parse.side_effect = _CustomClassError(payload)
+            async_client: Final = MagicMock()
+            async_client.post = AsyncMock(return_value=async_raw)
+            async_logging_obj: Final = MagicMock()
+
+            tracemalloc.start()
             try:
-                openai_chat.make_sync_openai_chat_completion_request(
-                    openai_client=mock_client,
-                    data={"messages": [{"role": "user", "content": "hi"}]},
-                    timeout=30,
-                    logging_obj=MagicMock(),
-                )
-                pytest.fail("expected OpenAIError")
-            except OpenAIError as sync_exc:
-                sync_tb: Final = traceback.format_exc()
-                assert sync_exc.status_code == 500
-                assert sync_exc.headers is not None
-                assert dict(sync_exc.headers) == {"x-request-id": "req_custom_cls"}
-                assert secret_marker not in str(sync_exc)
-                assert secret_marker not in sync_tb
-                assert len(str(sync_exc)) < 512
-                assert len(sync_tb) < 8192
+                try:
+                    openai_chat.make_sync_openai_chat_completion_request(
+                        openai_client=sync_client,
+                        data={"messages": [{"role": "user", "content": "hi"}]},
+                        timeout=30,
+                        logging_obj=sync_logging_obj,
+                    )
+                    pytest.fail("expected OpenAIError")
+                except OpenAIError as sync_exc:
+                    sync_tb: Final = traceback.format_exc()
+                    assert sync_exc.status_code == 500
+                    assert sync_exc.headers is not None
+                    assert dict(sync_exc.headers) == {"x-request-id": "req_custom_cls"}
+                    assert secret_marker not in str(sync_exc)
+                    assert secret_marker not in sync_tb
+                    assert len(str(sync_exc)) < 512
+                    assert len(sync_tb) < 8192
 
-            try:
-                await openai_chat.make_openai_chat_completion_request(
-                    openai_aclient=mock_aclient,
-                    data={"messages": [{"role": "user", "content": "hi"}], "stream": False},
-                    timeout=30,
-                    logging_obj=MagicMock(),
-                )
-                pytest.fail("expected OpenAIError")
-            except OpenAIError as async_exc:
-                async_tb: Final = traceback.format_exc()
-                assert async_exc.status_code == 500
-                assert async_exc.headers is not None
-                assert dict(async_exc.headers) == {"x-request-id": "req_custom_cls"}
-                assert secret_marker not in str(async_exc)
-                assert secret_marker not in async_tb
-                assert len(str(async_exc)) < 512
-                assert len(async_tb) < 8192
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
+                try:
+                    await openai_chat.make_openai_chat_completion_request(
+                        openai_aclient=async_client,
+                        data={"messages": [{"role": "user", "content": "hi"}], "stream": False},
+                        timeout=30,
+                        logging_obj=async_logging_obj,
+                    )
+                    pytest.fail("expected OpenAIError")
+                except OpenAIError as async_exc:
+                    async_tb: Final = traceback.format_exc()
+                    assert async_exc.status_code == 500
+                    assert async_exc.headers is not None
+                    assert dict(async_exc.headers) == {"x-request-id": "req_custom_cls"}
+                    assert secret_marker not in str(async_exc)
+                    assert secret_marker not in async_tb
+                    assert len(str(async_exc)) < 512
+                    assert len(async_tb) < 8192
 
-        assert peak < 1024 * 1024
+                _, peak = tracemalloc.get_traced_memory()
+                return peak
+            finally:
+                tracemalloc.stop()
+
+        await run_sync_and_async("warmup")
+        short_peak: Final = await run_sync_and_async(short_payload)
+        peak_8mb: Final = await run_sync_and_async(huge_payload)
+
+        assert peak_8mb < 1024 * 1024
+        assert peak_8mb - short_peak < 256 * 1024
 
     @pytest.mark.asyncio
     async def test_malicious_legacy_response_metaclass_never_invoked_sync_and_async(self) -> None:
