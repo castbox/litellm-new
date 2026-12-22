@@ -143,11 +143,16 @@ def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
     return preview if len(preview) <= max_chars else preview[:max_chars]
 
 
+_MAX_BUILTIN_EXCEPTION_NAME_LEN: Final = 64
+
+
 def _safe_exception_type_label(exc_type: type[BaseException]) -> str:
     if type(exc_type) is not type:
         return "Exception"
     name: Final = type.__getattribute__(exc_type, "__name__")
-    return name if isinstance(name, str) and getattr(builtins, name, None) is exc_type else "Exception"
+    if type(name) is not str or len(name) > _MAX_BUILTIN_EXCEPTION_NAME_LEN:
+        return "Exception"
+    return name if getattr(builtins, name, None) is exc_type else "Exception"
 
 
 def format_safe_exception_summary(exc: BaseException, *, max_chars: int = 2048) -> str:

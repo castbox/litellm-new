@@ -410,13 +410,21 @@ def _parse_chat_completion_response(
     except OpenAIError:
         raise
     except Exception as e:
+        raw_status: Final = getattr(e, "status_code", None) if isinstance(e, openai.APIError) else None
+        status_code: Final = raw_status if isinstance(raw_status, int) and 400 <= raw_status < 600 else 500
+        err_response: Final = getattr(e, "response", None) if isinstance(e, openai.APIError) else None
+        err_headers: Final = (
+            dict(err_response.headers)
+            if err_response is not None and hasattr(err_response, "headers")
+            else (headers or None)
+        )
         raise OpenAIError(
-            status_code=500,
+            status_code=status_code,
             message=(
                 f"error - {format_safe_exception_summary(e)}, "
-                f"Received response - {format_safe_error_preview(raw_response)}, "
-                f"Type of response - {type(raw_response)}"
+                f"Received response - {format_safe_error_preview(raw_response)}"
             ),
+            headers=err_headers,
         ) from None
     if not is_stream and not hasattr(response, "model_dump"):
         raise OpenAIError(
@@ -426,6 +434,7 @@ def _parse_chat_completion_response(
                 f"Received: {format_safe_error_preview(response)}. "
                 "Check the reverse proxy or model server configuration."
             ),
+            headers=headers or None,
         )
     return headers, response
 
@@ -591,19 +600,15 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 )
             )
             return _parse_chat_completion_response(raw_response, is_stream=bool(data.get("stream")))
-        except OpenAIError:
-            raise
         except openai.APITimeoutError as e:
             end_time = time.time()
             time_delta: Final = round(end_time - start_time, 2)
             e.message += f" - timeout value={timeout}, time taken={time_delta} seconds"
-            raise e
+            raise
         except openai.BadRequestError as e:
             if not is_output_token_limit_error(e):
                 raise
             return build_output_token_limit_response(e=e, data=data, is_async=True)
-        except Exception as e:
-            raise e
 
     @track_llm_api_timing()
     def make_sync_openai_chat_completion_request(
@@ -631,14 +636,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 )
             )
             return _parse_chat_completion_response(raw_response, is_stream=bool(data.get("stream")))
-        except OpenAIError:
-            raise
         except openai.BadRequestError as e:
             if not is_output_token_limit_error(e):
                 raise
             return build_output_token_limit_response(e=e, data=data, is_async=False)
-        except Exception as e:
-            raise e
 
     async def _call_agentic_completion_hooks_openai(
         self,
