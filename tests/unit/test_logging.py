@@ -1790,3 +1790,89 @@ def test_print_verbose_formats_args_only_when_set_verbose_is_on(monkeypatch, cap
     logging_module.print_verbose("key %s value %s", "k1", _StrCountingValue())
     assert _StrCountingValue.str_calls == 1
     assert capsys.readouterr().out == "key k1 value cached-vector\n"
+
+
+@pytest.mark.parametrize(
+    "filter_cls",
+    (SecretRedactionFilter, DiagnosticProcessingFilter),
+    ids=("secret_filter", "diagnostic_filter"),
+)
+def test_oversized_log_redacts_secrets_in_head_tail_and_cut_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    filter_cls: type[logging.Filter],
+) -> None:
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "1000")
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    limit: Final = 1000
+    head_secret: Final = "sk-headsecret1234567890abcdefghij"
+    head_cut_secret: Final = "Bearer headboundarytoken1234567890abcdef"
+    mid_secret: Final = "sk-middlesecret1234567890abcdefghij"
+    tail_cut_secret: Final = "Bearer tailboundarytoken1234567890abcdef"
+    tail_secret: Final = "sk-tailsecret1234567890abcdefghij"
+
+    padding_size: Final = 60_000
+    kept_budget: Final = limit - len(_stdout_truncation_marker(padding_size))
+    head_cut: Final = kept_budget // 2
+    tail_cut: Final = kept_budget - head_cut
+
+    head_prefix: Final = f"err {head_secret} "
+    head_pad: Final = ("word " * 200)[: max(0, head_cut - len(head_prefix) - 10)]
+    head_part: Final = f"{head_prefix}{head_pad} {head_cut_secret} "
+    tail_suffix: Final = f" {tail_secret} end"
+    tail_pad: Final = ("word " * 200)[: max(0, tail_cut - len(tail_suffix) - 10)]
+    tail_part: Final = f" {tail_cut_secret} {tail_pad}{tail_suffix}"
+    middle_pad: Final = "chunk " * 5000
+    payload: Final = f"{head_part}{middle_pad} {mid_secret} {middle_pad}{tail_part}"
+
+    record: Final = _make_record(logging.ERROR, "%s", (payload,))
+    assert filter_cls().filter(record) is True
+
+    message: Final = record.getMessage()
+    assert len(message) <= limit
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD in message
+    assert "REDACTED" in message
+    for leaked in (
+        head_secret,
+        "headboundarytoken",
+        mid_secret,
+        "tailboundarytoken",
+        tail_secret,
+    ):
+        assert leaked not in message
+
+
+@pytest.mark.parametrize(
+    "filter_cls",
+    (SecretRedactionFilter, DiagnosticProcessingFilter),
+    ids=("secret_filter", "diagnostic_filter"),
+)
+def test_oversized_8mb_sse_log_redaction_stays_fast(
+    monkeypatch: pytest.MonkeyPatch,
+    filter_cls: type[logging.Filter],
+) -> None:
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "4096")
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    head_secret: Final = "sk-sseheadsecret1234567890abcdefghij"
+    tail_secret: Final = "Bearer ssetailbearertoken1234567890abcdef"
+    chunk: Final = (
+        'data: {"id":"chatcmpl-123","object":"chat.completion.chunk",'
+        '"model":"gpt-6-luna","choices":[{"index":0,"delta":{"content":"Hello world "}}]}\n\n'
+    )
+    sse_8mb: Final = f"api_key={head_secret} " + chunk * (8 * 1024 * 1024 // len(chunk)) + f" Authorization: {tail_secret}"
+    record: Final = _make_record(logging.ERROR, "%s", (sse_8mb,))
+
+    start: Final = time.perf_counter()
+    assert filter_cls().filter(record) is True
+    elapsed_ms: Final = (time.perf_counter() - start) * 1000.0
+
+    message: Final = record.getMessage()
+    assert elapsed_ms < 200.0, f"{filter_cls.__name__} took {elapsed_ms:.1f}ms on 8MB SSE payload"
+    assert len(message) <= 4096
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD in message
+    assert head_secret not in message
+    assert tail_secret not in message
+    assert "REDACTED" in message

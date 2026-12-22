@@ -250,7 +250,12 @@ class SecretRedactionFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if not _ENABLE_SECRET_REDACTION or _is_redacted(record):
             return True
-        return _process_record(record, base64_limit=0, text_limit=0, redact=True)
+        return _process_record(
+            record,
+            base64_limit=_get_max_base64_length_stdout_log(),
+            text_limit=_get_max_string_length_stdout_log() if record.levelno >= logging.INFO else 0,
+            redact=True,
+        )
 
 
 _secret_filter: Final = SecretRedactionFilter()
@@ -423,8 +428,22 @@ def _replace_base64_run(match: "re.Match[str]") -> str:
     return f"[base64_data truncated: {format_base64_size(len(run))}]"
 
 
+_NON_BASE64_CHAR_RE: Final = re.compile(r"[^A-Za-z0-9+/]")
+
+
+def _has_possible_base64_run(text: str, min_chars: int) -> bool:
+    if len(text) < min_chars:
+        return False
+    step: Final = max(1, min_chars // 2)
+    search: Final = _NON_BASE64_CHAR_RE.search
+    return any(search(text, index, index + step) is None for index in range(0, len(text) - step + 1, step))
+
+
 def _collapse_base64_runs(text: str, limit: int) -> str:
-    return _base64_run_pattern(limit + 1).sub(_replace_base64_run, text)
+    min_chars: Final = limit + 1
+    if not _has_possible_base64_run(text, min_chars):
+        return text
+    return _base64_run_pattern(min_chars).sub(_replace_base64_run, text)
 
 
 def _extra_structure(key: str, value: object) -> object:
@@ -471,6 +490,26 @@ def _sort_processed_sets(original: object, processed: object) -> object:
     return processed
 
 
+_REDACTION_WINDOW_MARGIN: Final = 8192
+
+
+def _redact_and_truncate_for_stdout_log(text: str, text_limit: int) -> str:
+    if len(text) <= text_limit + 2 * _REDACTION_WINDOW_MARGIN:
+        scrubbed: Final = python_redact_string(text)
+        return _truncate_for_stdout_log(scrubbed, text_limit) if text_limit < len(scrubbed) else scrubbed
+
+    kept_chars: Final = text_limit - len(_stdout_truncation_marker(len(text)))
+    if kept_chars <= 0:
+        return python_redact_string(text[: text_limit + _REDACTION_WINDOW_MARGIN])[:text_limit]
+
+    head_chars: Final = kept_chars // 2
+    tail_chars: Final = kept_chars - head_chars
+    kept_head: Final = python_redact_string(text[: head_chars + _REDACTION_WINDOW_MARGIN])[:head_chars]
+    kept_tail: Final = python_redact_string(text[-(tail_chars + _REDACTION_WINDOW_MARGIN) :])[-tail_chars:]
+    skipped_chars: Final = len(text) - len(kept_head) - len(kept_tail)
+    return f"{kept_head}{_stdout_truncation_marker(skipped_chars)}{kept_tail}"
+
+
 def _python_process_diagnostic(
     message: str,
     exception: str | None,
@@ -482,6 +521,8 @@ def _python_process_diagnostic(
 ) -> tuple[str, str | None, str | None, tuple[str, ...], bool]:
     def process_text(text: str) -> str:
         collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
+        if redact and 0 < text_limit < len(collapsed):
+            return _redact_and_truncate_for_stdout_log(collapsed, text_limit)
         scrubbed: Final = python_redact_string(collapsed) if redact else collapsed
         return _truncate_for_stdout_log(scrubbed, text_limit) if 0 < text_limit < len(scrubbed) else scrubbed
 
@@ -551,9 +592,19 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
         + (((None, raw_template),) if raw_template is not None else ())
         + (((None, raw_color),) if raw_color is not None else ())
     )
-    candidate: Final = diagnostics.run(
-        lambda native: native.process_diagnostic(message, exception, stack, leaves, (redact, base64_limit, text_limit)),
-        lambda: _python_process_diagnostic(message, exception, stack, leaves, redact, base64_limit, text_limit),
+    oversized_for_native: Final = text_limit > 0 and (
+        len(message) > text_limit + 2 * _REDACTION_WINDOW_MARGIN
+        or (exception is not None and len(exception) > text_limit + 2 * _REDACTION_WINDOW_MARGIN)
+    )
+    candidate: Final = (
+        _python_process_diagnostic(message, exception, stack, leaves, redact, base64_limit, text_limit)
+        if oversized_for_native
+        else diagnostics.run(
+            lambda native: native.process_diagnostic(
+                message, exception, stack, leaves, (redact, base64_limit, text_limit)
+            ),
+            lambda: _python_process_diagnostic(message, exception, stack, leaves, redact, base64_limit, text_limit),
+        )
     )
     processed_message, processed_exception, processed_stack, processed_leaves, _ = (
         candidate

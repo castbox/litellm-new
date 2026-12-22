@@ -2,7 +2,8 @@
 Test for issue #17209: Clearer error when LLM endpoint returns empty response
 """
 
-from unittest.mock import MagicMock
+from typing import Final
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openai._legacy_response import LegacyAPIResponse
@@ -123,3 +124,83 @@ class TestEmptyResponseHandling:
 
         assert response == mock_stream
         assert headers == {"x-request-id": "123"}
+
+    def test_sync_oversized_sse_string_response_is_truncated(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        sse_chunk: Final = 'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"hello"}}]}\n\n'
+        oversized_sse: Final = sse_chunk * (1024 * 1024 // len(sse_chunk))
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = oversized_sse
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+
+        with pytest.raises(OpenAIError) as exc_info:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        error_message: Final = str(exc_info.value)
+        assert exc_info.value.status_code == 500
+        assert "Empty or invalid response from LLM endpoint" in error_message
+        assert "Check the reverse proxy or model server configuration" in error_message
+        assert f"[truncated, total {len(oversized_sse)} chars]" in error_message
+        assert len(error_message) < 4096
+
+    @pytest.mark.asyncio
+    async def test_async_oversized_sse_string_response_is_truncated(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        sse_chunk: Final = 'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"hello"}}]}\n\n'
+        oversized_sse: Final = sse_chunk * (8 * 1024 * 1024 // len(sse_chunk))
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = oversized_sse
+
+        mock_aclient: Final = MagicMock()
+        mock_aclient.post = AsyncMock(return_value=mock_raw_response)
+
+        with pytest.raises(OpenAIError) as exc_info:
+            await openai_chat.make_openai_chat_completion_request(
+                openai_aclient=mock_aclient,
+                data={"messages": [{"role": "user", "content": "test"}], "stream": False},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        error_message: Final = str(exc_info.value)
+        assert exc_info.value.status_code == 500
+        assert "Empty or invalid response from LLM endpoint" in error_message
+        assert "Check the reverse proxy or model server configuration" in error_message
+        assert f"[truncated, total {len(oversized_sse)} chars]" in error_message
+        assert len(error_message) < 4096
+
+    def test_sync_oversized_non_string_invalid_response_is_truncated(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        oversized_payload: Final = {"raw": "x" * 10000}
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = oversized_payload
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+
+        with pytest.raises(OpenAIError) as exc_info:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        error_message: Final = str(exc_info.value)
+        assert exc_info.value.status_code == 500
+        assert "Empty or invalid response from LLM endpoint" in error_message
+        assert f"[truncated, total {len(repr(oversized_payload))} chars]" in error_message
+        assert len(error_message) < 4096

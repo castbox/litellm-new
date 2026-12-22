@@ -400,6 +400,28 @@ def _request_without_sdk_transform(
     return body, options
 
 
+_MAX_INVALID_RESPONSE_PREVIEW_CHARS: Final = 2048
+
+
+def _format_invalid_response_preview(response: object) -> str:
+    if isinstance(response, str):
+        if len(response) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS:
+            preview: Final = repr(response[:_MAX_INVALID_RESPONSE_PREVIEW_CHARS])
+            return f"{preview} ... [truncated, total {len(response)} chars]"
+        return repr(response)
+    rendered: Final = repr(response)
+    if len(rendered) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS:
+        return f"{rendered[:_MAX_INVALID_RESPONSE_PREVIEW_CHARS]} ... [truncated, total {len(rendered)} chars]"
+    return rendered
+
+
+def _format_raw_response_str(raw_response: object) -> str:
+    rendered: Final = str(raw_response)
+    if len(rendered) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS:
+        return f"{rendered[:_MAX_INVALID_RESPONSE_PREVIEW_CHARS]} ... [truncated, total {len(rendered)} chars]"
+    return rendered
+
+
 class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     def __init__(self) -> None:
         super().__init__()
@@ -570,7 +592,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if not data.get("stream") and not hasattr(response, "model_dump"):
                 raise OpenAIError(
                     status_code=500,
-                    message=f"Empty or invalid response from LLM endpoint. Received: {response!r}. Check the reverse proxy or model server configuration.",
+                    message=(
+                        "Empty or invalid response from LLM endpoint. "
+                        f"Received: {_format_invalid_response_preview(response)}. "
+                        "Check the reverse proxy or model server configuration."
+                    ),
                 )
             return headers, response
         except openai.APITimeoutError as e:
@@ -620,7 +646,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             if not data.get("stream") and not hasattr(response, "model_dump"):
                 raise OpenAIError(
                     status_code=500,
-                    message=f"Empty or invalid response from LLM endpoint. Received: {response!r}. Check the reverse proxy or model server configuration.",
+                    message=(
+                        "Empty or invalid response from LLM endpoint. "
+                        f"Received: {_format_invalid_response_preview(response)}. "
+                        "Check the reverse proxy or model server configuration."
+                    ),
                 )
             return headers, response
         except OpenAIError:
@@ -632,7 +662,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             if raw_response is not None:
                 raise Exception(
-                    f"error - {e}, Received response - {raw_response}, Type of response - {type(raw_response)}"
+                    f"error - {e}, Received response - {_format_raw_response_str(raw_response)}, "
+                    f"Type of response - {type(raw_response)}"
                 )
             else:
                 raise e
