@@ -5,7 +5,7 @@ use percent_encoding::percent_decode_str;
 
 use crate::{REDACTED, SecretRedactor};
 
-const REDACTION_WINDOW_MARGIN: usize = 8192;
+const MAX_FULL_REDACTION_CHARS: usize = 16384;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
@@ -125,8 +125,8 @@ impl Processor {
             let text_limit = policy.text_limit as usize;
             if collapsed.len() > text_limit {
                 let length = char_count(&collapsed);
-                if length > text_limit {
-                    return self.redact_and_truncate(&collapsed, length, text_limit);
+                if length > text_limit && length > MAX_FULL_REDACTION_CHARS {
+                    return Ok(redacted_oversized_summary(length, text_limit));
                 }
             }
         }
@@ -160,66 +160,22 @@ impl Processor {
             let text_limit = policy.text_limit as usize;
             if collapsed.len() > text_limit {
                 let length = char_count(&collapsed);
-                if length > text_limit {
-                    if self.redactor.is_sensitive_key(key) {
-                        return Ok(REDACTED.to_owned());
-                    }
-                    return self.redact_and_truncate(&collapsed, length, text_limit);
+                if length > text_limit && length > MAX_FULL_REDACTION_CHARS {
+                    return Ok(redacted_oversized_summary(length, text_limit));
                 }
             }
         }
-        self.redact_structured_text(key, &collapsed)
-    }
-
-    fn redact_and_truncate(&self, text: &str, length: usize, text_limit: usize) -> Result<String> {
-        if length <= text_limit.saturating_add(2 * REDACTION_WINDOW_MARGIN) {
-            let redacted = self.redact_text(text)?;
-            return Ok(if char_count(&redacted) > text_limit {
-                truncate_text(&redacted, text_limit)
+        let redacted = self.redact_structured_text(key, &collapsed)?;
+        Ok(
+            if policy.text_limit > 0
+                && redacted.len() > policy.text_limit as usize
+                && char_count(&redacted) > policy.text_limit as usize
+            {
+                truncate_text(&redacted, policy.text_limit as usize)
             } else {
                 redacted
-            });
-        }
-
-        let kept = text_limit.saturating_sub(marker(length).len());
-        if kept == 0 {
-            let head_window =
-                &text[..char_offset(text, text_limit.saturating_add(REDACTION_WINDOW_MARGIN))];
-            let redacted_head = self.redact_text(head_window)?;
-            let head_margin = &head_window[char_offset(head_window, text_limit)..];
-            if has_unclosed_block_marker(&redacted_head) || !has_safe_delimiter(head_margin) {
-                return Ok(REDACTED[..REDACTED.len().min(text_limit)].to_owned());
-            }
-            return Ok(redacted_head[..char_offset(&redacted_head, text_limit)].to_owned());
-        }
-
-        let head = kept / 2;
-        let tail = kept - head;
-        let head_window = &text[..char_offset(text, head.saturating_add(REDACTION_WINDOW_MARGIN))];
-        let tail_window =
-            &text[char_offset_from_end(text, tail.saturating_add(REDACTION_WINDOW_MARGIN))..];
-        let redacted_head = self.redact_text(head_window)?;
-        let redacted_tail = self.redact_text(tail_window)?;
-
-        let head_margin = &head_window[char_offset(head_window, head)..];
-        let tail_margin = &tail_window[..char_offset(tail_window, REDACTION_WINDOW_MARGIN)];
-        let head_unclosed = has_unclosed_block_marker(&redacted_head);
-        let head_unsafe = head_unclosed || !has_safe_delimiter(head_margin);
-        let tail_unsafe =
-            head_unclosed || has_unclosed_block_marker(&redacted_tail) || !has_safe_delimiter(tail_margin);
-
-        let kept_head = if head_unsafe {
-            &REDACTED[..REDACTED.len().min(head)]
-        } else {
-            &redacted_head[..char_offset(&redacted_head, head)]
-        };
-        let kept_tail = if tail_unsafe {
-            &REDACTED[..REDACTED.len().min(tail)]
-        } else {
-            &redacted_tail[char_offset_from_end(&redacted_tail, tail)..]
-        };
-        let skipped = length.saturating_sub(char_count(kept_head) + char_count(kept_tail));
-        Ok(format!("{kept_head}{}{kept_tail}", marker(skipped)))
+            },
+        )
     }
 
     fn scrub_access_arg(&self, value: &str) -> Result<String> {
@@ -266,19 +222,13 @@ impl Processor {
     }
 }
 
-fn has_unclosed_block_marker(text: &str) -> bool {
-    let lowered = text.to_ascii_lowercase();
-    lowered.contains("private key-----")
-        || (lowered.contains("\"service_account\"") && lowered.contains("\"type\""))
-}
-
-fn has_safe_delimiter(text: &str) -> bool {
-    text.bytes().any(|byte| {
-        matches!(
-            byte,
-            b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'"' | b',' | b'}' | b')' | b']' | b'>' | b'&'
-        )
-    })
+fn redacted_oversized_summary(total_chars: usize, limit: usize) -> String {
+    let summary = format!("{REDACTED} {}", marker(total_chars));
+    if summary.len() <= limit {
+        summary
+    } else {
+        REDACTED[..REDACTED.len().min(limit)].to_owned()
+    }
 }
 
 fn char_count(text: &str) -> usize {
@@ -296,19 +246,6 @@ fn char_offset(text: &str, count: usize) -> usize {
     text.char_indices()
         .nth(count)
         .map_or(text.len(), |(index, _)| index)
-}
-
-fn char_offset_from_end(text: &str, tail_count: usize) -> usize {
-    if tail_count == 0 {
-        return text.len();
-    }
-    if text.is_ascii() {
-        return text.len().saturating_sub(tail_count);
-    }
-    text.char_indices()
-        .rev()
-        .nth(tail_count - 1)
-        .map_or(0, |(index, _)| index)
 }
 
 fn marker(skipped_chars: usize) -> String {
@@ -534,7 +471,8 @@ mod tests {
         assert!(output.leaves[0].chars().count() <= 4096);
         assert!(!output.leaves[0].contains(head_secret));
         assert!(!output.leaves[0].contains(tail_secret));
-        assert_eq!(output.leaves[1], REDACTED);
+        assert!(output.leaves[1].contains(REDACTED));
+        assert!(!output.leaves[1].contains(head_secret));
     }
 
     #[test]

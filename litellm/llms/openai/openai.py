@@ -1,5 +1,4 @@
 import inspect
-import reprlib
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping
@@ -401,61 +400,7 @@ def _request_without_sdk_transform(
     return body, options
 
 
-_MAX_INVALID_RESPONSE_PREVIEW_CHARS: Final = 2048
-
-
-def _build_bounded_repr() -> reprlib.Repr:
-    bounded: Final = reprlib.Repr()
-    bounded.maxstring = _MAX_INVALID_RESPONSE_PREVIEW_CHARS + 8192
-    bounded.maxother = _MAX_INVALID_RESPONSE_PREVIEW_CHARS + 8192
-    bounded.maxdict = 10
-    bounded.maxlist = 10
-    bounded.maxtuple = 10
-    bounded.maxset = 10
-    bounded.maxfrozenset = 10
-    bounded.maxarray = 10
-    return bounded
-
-
-_BOUNDED_REPR: Final = _build_bounded_repr()
-
-
-def _format_invalid_response_preview(response: object) -> str:
-    from litellm.litellm_core_utils.secret_redaction import redact_prefix_preview
-
-    if isinstance(response, str):
-        if len(response) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS:
-            safe_preview: Final = redact_prefix_preview(response, _MAX_INVALID_RESPONSE_PREVIEW_CHARS)
-            return f"{safe_preview!r} ... [truncated, total {len(response)} chars]"
-        return repr(response)
-    if isinstance(response, (bytes, bytearray)):
-        if len(response) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS:
-            decoded: Final = bytes(response[: _MAX_INVALID_RESPONSE_PREVIEW_CHARS + 8192]).decode(
-                "utf-8", errors="replace"
-            )
-            safe_bytes_preview: Final = redact_prefix_preview(decoded, _MAX_INVALID_RESPONSE_PREVIEW_CHARS)
-            return f"{safe_bytes_preview!r} ... [truncated {type(response).__name__}, total {len(response)} bytes]"
-        return repr(response)
-    bounded: Final = _BOUNDED_REPR.repr(response)
-    if len(bounded) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS or "..." in bounded:
-        safe_obj_preview: Final = redact_prefix_preview(bounded, _MAX_INVALID_RESPONSE_PREVIEW_CHARS)
-        return f"{safe_obj_preview} ... [truncated {type(response).__name__}]"
-    return bounded
-
-
-def _format_raw_response_str(raw_response: object) -> str:
-    from litellm.litellm_core_utils.secret_redaction import redact_prefix_preview
-
-    if isinstance(raw_response, str):
-        if len(raw_response) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS:
-            safe_str: Final = redact_prefix_preview(raw_response, _MAX_INVALID_RESPONSE_PREVIEW_CHARS)
-            return f"{safe_str} ... [truncated, total {len(raw_response)} chars]"
-        return raw_response
-    bounded: Final = _BOUNDED_REPR.repr(raw_response)
-    if len(bounded) > _MAX_INVALID_RESPONSE_PREVIEW_CHARS or "..." in bounded:
-        safe_raw: Final = redact_prefix_preview(bounded, _MAX_INVALID_RESPONSE_PREVIEW_CHARS)
-        return f"{safe_raw} ... [truncated {type(raw_response).__name__}]"
-    return str(raw_response)
+from litellm.litellm_core_utils.secret_redaction import format_safe_error_preview
 
 
 class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
@@ -630,7 +575,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     status_code=500,
                     message=(
                         "Empty or invalid response from LLM endpoint. "
-                        f"Received: {_format_invalid_response_preview(response)}. "
+                        f"Received: {format_safe_error_preview(response)}. "
                         "Check the reverse proxy or model server configuration."
                     ),
                 )
@@ -684,7 +629,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     status_code=500,
                     message=(
                         "Empty or invalid response from LLM endpoint. "
-                        f"Received: {_format_invalid_response_preview(response)}. "
+                        f"Received: {format_safe_error_preview(response)}. "
                         "Check the reverse proxy or model server configuration."
                     ),
                 )
@@ -698,7 +643,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             if raw_response is not None:
                 raise Exception(
-                    f"error - {e}, Received response - {_format_raw_response_str(raw_response)}, "
+                    f"error - {e}, Received response - {format_safe_error_preview(raw_response)}, "
                     f"Type of response - {type(raw_response)}"
                 )
             else:

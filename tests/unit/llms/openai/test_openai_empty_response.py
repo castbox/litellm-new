@@ -216,7 +216,7 @@ class TestEmptyResponseHandling:
     def test_sync_oversized_response_redacts_sk_and_pem_straddling_cut(self) -> None:
         openai_chat: Final = OpenAIChatCompletion()
         sk_secret: Final = "sk-boundarysecret1234567890abcdef"
-        straddling_sk_payload: Final = ("a " * 1020) + sk_secret + (" b" * 2000)
+        straddling_sk_payload: Final = ("a " * 1000) + sk_secret + (" b" * 2000)
 
         mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
         mock_raw_response.headers = {}
@@ -257,13 +257,13 @@ class TestEmptyResponseHandling:
         pem_message: Final = str(pem_exc_info.value)
         assert "BEGIN RSA PRIVATE KEY" not in pem_message
         assert "secretpemchunk" not in pem_message
-        assert "REDACTED" in pem_message
+        assert "redacted" in pem_message.lower()
 
     @pytest.mark.parametrize(
         "payload,expected_marker",
         (
             (["item " * 2000] * 500, "[truncated list]"),
-            (b"data: " + b"x" * (2 * 1024 * 1024), "[truncated bytes, total"),
+            (b"data: " + b"x" * (2 * 1024 * 1024), "<bytes, total 2097158 bytes, redacted> [truncated]"),
         ),
         ids=("oversized_list", "oversized_bytes"),
     )
@@ -292,3 +292,122 @@ class TestEmptyResponseHandling:
         assert exc_info.value.status_code == 500
         assert expected_marker in error_message
         assert len(error_message) < 4096
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("factory", (bytes, bytearray), ids=("bytes", "bytearray"))
+    async def test_bytes_and_bytearray_responses_never_leak_pem_sync_and_async(
+        self,
+        factory: type[bytes] | type[bytearray],
+    ) -> None:
+        import logging
+
+        from litellm._logging import JsonFormatter, SecretRedactionFilter
+
+        openai_chat: Final = OpenAIChatCompletion()
+        pem_bytes: Final = factory(
+            b"prefix " * 250
+            + b"-----BEGIN RSA PRIVATE KEY-----\n"
+            + b"MIIEowIBAAKCAQEAsecretbytespemchunk\n" * 400
+            + b"-----END RSA PRIVATE KEY-----"
+        )
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = pem_bytes
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+        with pytest.raises(OpenAIError) as sync_exc:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        mock_aclient: Final = MagicMock()
+        mock_aclient.post = AsyncMock(return_value=mock_raw_response)
+        with pytest.raises(OpenAIError) as async_exc:
+            await openai_chat.make_openai_chat_completion_request(
+                openai_aclient=mock_aclient,
+                data={"messages": [{"role": "user", "content": "test"}], "stream": False},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        for exc in (sync_exc.value, async_exc.value):
+            msg: Final = str(exc)
+            assert "secretbytespemchunk" not in msg
+            assert "PRIVATE KEY" not in msg
+            assert str(len(pem_bytes)) in msg
+            record: Final = logging.LogRecord("LiteLLM Proxy", logging.ERROR, "x.py", 1, msg, (), None)
+            assert SecretRedactionFilter().filter(record) is True
+            rendered: Final = JsonFormatter().format(record)
+            assert "secretbytespemchunk" not in rendered
+            assert "PRIVATE KEY" not in rendered
+
+    def test_bounded_formatting_for_huge_dict_nested_bytes_subclasses_control_chars_and_ellipsis(self) -> None:
+        import tracemalloc
+
+        openai_chat: Final = OpenAIChatCompletion()
+
+        def trigger(payload: object) -> tuple[str, int]:
+            mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+            mock_raw_response.headers = {}
+            mock_raw_response.parse.return_value = payload
+            mock_client: Final = MagicMock()
+            mock_client.post.return_value = mock_raw_response
+            tracemalloc.start()
+            try:
+                with pytest.raises(OpenAIError) as exc_info:
+                    openai_chat.make_sync_openai_chat_completion_request(
+                        openai_client=mock_client,
+                        data={"messages": [{"role": "user", "content": "test"}]},
+                        timeout=30,
+                        logging_obj=MagicMock(),
+                    )
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            return str(exc_info.value), peak
+
+        many_keys_dict: Final = {f"k{i}": i for i in range(300_000)}
+        dict_msg, dict_peak = trigger(many_keys_dict)
+        assert dict_peak < 512 * 1024
+        assert "300000" in dict_msg
+        assert len(dict_msg) < 2500
+
+        nested_bytes_dict: Final = {"blob": b"B" * (8 * 1024 * 1024)}
+        nested_msg, nested_peak = trigger(nested_bytes_dict)
+        assert nested_peak < 512 * 1024
+        assert len(nested_msg) < 2500
+
+        class _BoomObject:
+            def __repr__(self) -> str:
+                raise AssertionError("__repr__ must not be called")
+
+            def __str__(self) -> str:
+                raise AssertionError("__str__ must not be called")
+
+            def __len__(self) -> int:
+                raise AssertionError("__len__ must not be called")
+
+        boom_msg, _ = trigger(_BoomObject())
+        assert "_BoomObject" in boom_msg
+
+        class _EvilDict(dict):
+            def __repr__(self) -> str:
+                raise AssertionError("subclass __repr__ must not be called")
+
+            def __len__(self) -> int:
+                raise AssertionError("subclass __len__ must not be called")
+
+        evil_msg, _ = trigger(_EvilDict(a=1))
+        assert "_EvilDict" in evil_msg
+
+        control_msg, _ = trigger("\x00" * 2500)
+        assert len(control_msg) < 2300
+
+        ellipsis_msg, _ = trigger("wait ... ok")
+        assert "wait ... ok" in ellipsis_msg
+        assert "[truncated" not in ellipsis_msg

@@ -1925,7 +1925,10 @@ def test_oversized_8mb_sse_extra_and_stack_stay_fast_and_redacted(
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in record.detail
     assert head_secret not in record.detail
     assert tail_secret not in record.detail
-    assert record.api_key == "REDACTED"
+    assert isinstance(record.api_key, str)
+    assert "REDACTED" in record.api_key
+    assert head_secret not in record.api_key
+    assert tail_secret not in record.api_key
     assert isinstance(record.stack_info, str)
     assert len(record.stack_info) <= 4096
     assert head_secret not in record.stack_info
@@ -2019,25 +2022,6 @@ def test_prefixed_sensitive_extra_key_redacts_oversized_value(
     assert "safe-value" in record.requires_authorization
 
 
-def test_is_sensitive_key_matches_structured_redaction_rules() -> None:
-    cases: Final = (
-        ("api_key", True),
-        ("provider_api_key", True),
-        ("x-api-key", True),
-        ("db_password", True),
-        ("rsa_private_key", True),
-        ("custom_master_key", True),
-        ("user_access_token", True),
-        ("authorization", True),
-        ("requires_authorization", False),
-        ("x_authorization", False),
-        ("detail", False),
-    )
-    for key, expected in cases:
-        assert secret_redaction.is_sensitive_key(key) is expected
-        assert (secret_redaction.python_redact_structured_value(key, "a" * 20) == secret_redaction.REDACTED) is expected
-
-
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_nested_structured_extra_and_multibyte_unicode_oversized_redaction(
     monkeypatch: pytest.MonkeyPatch,
@@ -2067,3 +2051,44 @@ def test_nested_structured_extra_and_multibyte_unicode_oversized_redaction(
     assert isinstance(record.nested["items"], list)
     assert len(record.nested["items"][0]) <= 1000
     assert secret not in record.nested["items"][0]
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_oversized_special_char_password_spaced_bearer_and_service_account_never_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "1000")
+    monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", "0")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    special_password: Final = "password=" + ("sec!@#_pw$%^ " * 2000) + "tailsecretpw999"
+    spaced_bearer: Final = "Authorization: Bearer" + (" " * 12_000) + "spacedbearertoken1234567890abcdef"
+    service_account_json: Final = (
+        '{"type": "service_account", "project_id": "demo", "client_email": "svc@example.com", '
+        '"note": "' + ("pad " * 6000) + '", "private_key_id": "svc-key-leak-987654"}'
+    )
+
+    for payload, forbidden in (
+        (special_password, "tailsecretpw999"),
+        (spaced_bearer, "spacedbearertoken1234567890abcdef"),
+        (service_account_json, "svc-key-leak-987654"),
+    ):
+        record: Final = _make_record(logging.ERROR, "%s", (payload,))
+        assert SecretRedactionFilter().filter(record) is True
+        message: Final = record.getMessage()
+        assert len(message) <= 1000
+        assert forbidden not in message
+        assert "REDACTED" in message
+
+        diag_record: Final = _make_record(logging.ERROR, "%s", (payload,))
+        assert DiagnosticProcessingFilter().filter(diag_record) is True
+        assert forbidden not in diag_record.getMessage()
+
+        json_record: Final = _make_record(logging.ERROR, "failed")
+        json_record.detail = payload
+        rendered: Final = JsonFormatter().format(json_record)
+        assert forbidden not in rendered

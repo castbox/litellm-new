@@ -91,53 +91,38 @@ def _build_secret_patterns() -> "re.Pattern[str]":
 
 _SECRET_RE: Final = _build_secret_patterns()
 
-_KEY_NAME_ALTERNATIVES: Final[tuple[str, ...]] = (
-    r"api[_-]?key",
-    r"x-api-key|api-key",
-    r"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)",
-    r"litellm\.[A-Za-z0-9_]*_key",
-    r"private_key",
-    r"master_key|xai_key|database_url|db_url|connection_string|"
-    r"aws_secret_access_key|aws_session_token|aws_access_key_id|s3_secret_access_key|s3_access_key_id|"
-    r"signing_key|encryption_key|"
-    r"auth_token|access_token|refresh_token|authorization_token|"
-    r"slack_webhook_url|webhook_url|"
-    r"database_connection_string|"
-    r"huggingface_token|jwt_secret",
-    r"\bauthorization",
-)
-
-_SENSITIVE_KEY_RE: Final = re.compile(
-    r"(?:" + "|".join(_KEY_NAME_ALTERNATIVES) + r")$",
-    re.IGNORECASE,
-)
-
-_SAFE_TOKEN_DELIMITERS: Final = frozenset(" \t\r\n'\",})]>&")
-REDACTION_WINDOW_MARGIN: Final = 8192
+MAX_FULL_REDACTION_CHARS: Final = 16384
+_MAX_SAFE_INT_BITS: Final = 1024
 
 
-def is_sensitive_key(key: str | None) -> bool:
-    return key is not None and bool(_SENSITIVE_KEY_RE.search(key.strip()))
-
-
-def has_unclosed_block_marker(text: str) -> bool:
-    lowered: Final = text.lower()
-    return "private key-----" in lowered or ('"service_account"' in lowered and '"type"' in lowered)
-
-
-def has_safe_delimiter(text: str) -> bool:
-    return any(ch in _SAFE_TOKEN_DELIMITERS for ch in text)
-
-
-def redact_prefix_preview(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars + REDACTION_WINDOW_MARGIN:
-        redacted_full: Final = redact_string(text)
-        return redacted_full[:max_chars] if len(redacted_full) > max_chars else redacted_full
-    window: Final = text[: max_chars + REDACTION_WINDOW_MARGIN]
-    redacted_window: Final = redact_string(window)
-    if has_unclosed_block_marker(redacted_window) or not has_safe_delimiter(window[max_chars:]):
-        return REDACTED[:max_chars]
-    return redacted_window[:max_chars]
+def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
+    value_type: Final = type(value)
+    if value is None:
+        return "None"
+    if value_type is bool:
+        return "True" if value else "False"
+    if value_type is int:
+        int_val: Final = int(value)
+        return repr(int_val) if int_val.bit_length() <= _MAX_SAFE_INT_BITS else f"<int, bits={int_val.bit_length()}>"
+    if value_type is float:
+        return repr(value)
+    if value_type is str:
+        text: Final = str(value)
+        if not text:
+            return "''"
+        if len(text) > MAX_FULL_REDACTION_CHARS:
+            return f"<oversized str, redacted> [truncated, total {len(text)} chars]"
+        rendered: Final = repr(redact_string(text))
+        if len(rendered) <= max_chars:
+            return rendered
+        suffix: Final = f"... [truncated, total {len(text)} chars]"
+        budget: Final = max_chars - len(suffix)
+        return f"{rendered[:budget]}{suffix}" if budget > 0 else f"<str, total {len(text)} chars, redacted>"[:max_chars]
+    if value_type is bytes or value_type is bytearray:
+        return f"<{value_type.__name__}, total {len(value)} bytes, redacted> [truncated]"
+    if value_type in (dict, list, tuple, set, frozenset):
+        return f"<{value_type.__name__}, len={len(value)}> [truncated {value_type.__name__}]"
+    return f"<{value_type.__name__}>"
 
 
 def python_redact_string(value: str) -> str:

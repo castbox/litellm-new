@@ -31,11 +31,8 @@ from litellm.litellm_core_utils.env_utils import get_env_int
 from litellm.litellm_core_utils.safe_json_dumps import UNSERIALIZABLE_OBJECT, safe_dumps, safe_json_structure
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.secret_redaction import (
+    MAX_FULL_REDACTION_CHARS,
     REDACTED,
-    REDACTION_WINDOW_MARGIN,
-    has_safe_delimiter,
-    has_unclosed_block_marker,
-    is_sensitive_key,
     python_redact_string,
     python_redact_structured_value,
     redact_internal_details,
@@ -494,40 +491,9 @@ def _sort_processed_sets(original: object, processed: object) -> object:
     return processed
 
 
-_REDACTION_WINDOW_MARGIN: Final = REDACTION_WINDOW_MARGIN
-
-
-def _redact_and_truncate_for_stdout_log(text: str, text_limit: int) -> str:
-    if len(text) <= text_limit + 2 * _REDACTION_WINDOW_MARGIN:
-        scrubbed: Final = python_redact_string(text)
-        return _truncate_for_stdout_log(scrubbed, text_limit) if text_limit < len(scrubbed) else scrubbed
-
-    kept_chars: Final = text_limit - len(_stdout_truncation_marker(len(text)))
-    if kept_chars <= 0:
-        head_window: Final = text[: text_limit + _REDACTION_WINDOW_MARGIN]
-        redacted_head: Final = python_redact_string(head_window)
-        if has_unclosed_block_marker(redacted_head) or not has_safe_delimiter(head_window[text_limit:]):
-            return REDACTED[:text_limit]
-        return redacted_head[:text_limit]
-
-    head_chars: Final = kept_chars // 2
-    tail_chars: Final = kept_chars - head_chars
-    head_slice: Final = text[: head_chars + _REDACTION_WINDOW_MARGIN]
-    tail_slice: Final = text[-(tail_chars + _REDACTION_WINDOW_MARGIN) :]
-    redacted_head_slice: Final = python_redact_string(head_slice)
-    redacted_tail_slice: Final = python_redact_string(tail_slice)
-
-    head_unclosed: Final = has_unclosed_block_marker(redacted_head_slice)
-    head_unsafe: Final = head_unclosed or not has_safe_delimiter(head_slice[head_chars:])
-    tail_unsafe: Final = (
-        head_unclosed
-        or has_unclosed_block_marker(redacted_tail_slice)
-        or not has_safe_delimiter(tail_slice[:_REDACTION_WINDOW_MARGIN])
-    )
-    kept_head: Final = REDACTED[:head_chars] if head_unsafe else redacted_head_slice[:head_chars]
-    kept_tail: Final = REDACTED[:tail_chars] if tail_unsafe else redacted_tail_slice[-tail_chars:]
-    skipped_chars: Final = len(text) - len(kept_head) - len(kept_tail)
-    return f"{kept_head}{_stdout_truncation_marker(skipped_chars)}{kept_tail}"
+def _redacted_oversized_summary(total_chars: int, text_limit: int) -> str:
+    summary: Final = f"{REDACTED} {_stdout_truncation_marker(total_chars)}"
+    return summary if len(summary) <= text_limit else REDACTED[:text_limit]
 
 
 def _process_structured_leaf(
@@ -541,11 +507,10 @@ def _process_structured_leaf(
     if not redact:
         return text
     collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
-    if 0 < text_limit < len(collapsed):
-        if is_sensitive_key(key):
-            return REDACTED
-        return _redact_and_truncate_for_stdout_log(collapsed, text_limit)
-    return python_redact_structured_value(key, collapsed)
+    if 0 < text_limit < len(collapsed) and len(collapsed) > MAX_FULL_REDACTION_CHARS:
+        return _redacted_oversized_summary(len(collapsed), text_limit)
+    scrubbed: Final = python_redact_structured_value(key, collapsed)
+    return _truncate_for_stdout_log(scrubbed, text_limit) if 0 < text_limit < len(scrubbed) else scrubbed
 
 
 def _python_process_diagnostic(
@@ -559,8 +524,8 @@ def _python_process_diagnostic(
 ) -> tuple[str, str | None, str | None, tuple[str, ...], bool]:
     def process_text(text: str) -> str:
         collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
-        if redact and 0 < text_limit < len(collapsed):
-            return _redact_and_truncate_for_stdout_log(collapsed, text_limit)
+        if redact and 0 < text_limit < len(collapsed) and len(collapsed) > MAX_FULL_REDACTION_CHARS:
+            return _redacted_oversized_summary(len(collapsed), text_limit)
         scrubbed: Final = python_redact_string(collapsed) if redact else collapsed
         return _truncate_for_stdout_log(scrubbed, text_limit) if 0 < text_limit < len(scrubbed) else scrubbed
 
