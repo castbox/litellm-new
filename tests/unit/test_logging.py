@@ -2034,7 +2034,7 @@ def test_nested_structured_extra_and_multibyte_unicode_oversized_redaction(
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
 
     secret: Final = "sk-unicodesecret1234567890abcdefghij"
-    unicode_body: Final = f"你好世界é🚀 {secret} " + ("中文测试é " * 3000) + f" Bearer tokentail1234567890abcdef"
+    unicode_body: Final = f"你好世界é🚀 {secret} " + ("中文测试é " * 3000) + " Bearer tokentail1234567890abcdef"
     record: Final = _make_record(logging.ERROR, "%s", (unicode_body,))
     record.nested = {
         "provider_api_key": "nested-secret " * 500,
@@ -2092,3 +2092,109 @@ def test_oversized_special_char_password_spaced_bearer_and_service_account_never
         json_record.detail = payload
         rendered: Final = JsonFormatter().format(json_record)
         assert forbidden not in rendered
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_base64_collapse_never_breaks_bearer_or_password_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "4096")
+    monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", "100")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    b64_part: Final = _base64_run(200)
+    mixed_bearer: Final = f"Authorization: Bearer {b64_part}-bearertail999"
+    mixed_password: Final = f"password={b64_part}!pwtail999"
+
+    for payload, forbidden in (
+        (mixed_bearer, "bearertail999"),
+        (mixed_password, "pwtail999"),
+    ):
+        for filter_cls in (SecretRedactionFilter, DiagnosticProcessingFilter):
+            rec: Final = _make_record(logging.ERROR, "%s", (payload,))
+            assert filter_cls().filter(rec) is True
+            assert forbidden not in rec.getMessage()
+            assert "REDACTED" in rec.getMessage()
+
+            extra_rec: Final = _make_record(logging.ERROR, "err")
+            extra_rec.detail = payload
+            assert filter_cls().filter(extra_rec) is True
+            assert forbidden not in str(extra_rec.detail)
+
+        json_rec: Final = _make_record(logging.ERROR, "err")
+        json_rec.detail = payload
+        rendered: Final = JsonFormatter().format(json_rec)
+        assert forbidden not in rendered
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    "level,text_limit_env,base64_limit_env",
+    (
+        (logging.DEBUG, "4096", "4096"),
+        (logging.ERROR, "0", "4096"),
+        (logging.ERROR, "999999", "4096"),
+        (logging.ERROR, "4096", "0"),
+    ),
+    ids=("debug_level", "text_limit_zero", "text_limit_above_threshold", "base64_limit_zero"),
+)
+def test_oversized_8mb_sse_always_enforces_safe_redaction_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+    level: int,
+    text_limit_env: str,
+    base64_limit_env: str,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", text_limit_env)
+    monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", base64_limit_env)
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    head_secret: Final = "sk-debuglimitsecret1234567890abcdefghij"
+    tail_secret: Final = "Bearer debuglimittailtoken1234567890abcdef"
+    sse_8mb: Final = _build_8mb_sse_payload(head_secret, tail_secret)
+    record: Final = _make_record(level, "%s", (sse_8mb,))
+
+    start: Final = time.perf_counter()
+    assert SecretRedactionFilter().filter(record) is True
+    elapsed_ms: Final = (time.perf_counter() - start) * 1000.0
+
+    message: Final = record.getMessage()
+    assert elapsed_ms < 200.0, f"took {elapsed_ms:.1f}ms"
+    assert len(message) < 1024
+    assert "REDACTED" in message
+    assert head_secret not in message
+    assert tail_secret not in message
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_full_redaction_threshold_boundary_minus_one_equal_plus_one(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "0")
+    monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", "0")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    limit: Final = secret_redaction.MAX_FULL_REDACTION_CHARS
+    secret: Final = "sk-thresholdsecret1234567890abcdefghij"
+
+    for size, expect_summary in ((limit - 1, False), (limit, False), (limit + 1, True)):
+        prefix: Final = f"ok {secret} "
+        payload: Final = prefix + ("a" * (size - len(prefix)))
+        assert len(payload) == size
+        rec: Final = _make_record(logging.ERROR, "%s", (payload,))
+        assert SecretRedactionFilter().filter(rec) is True
+        msg: Final = rec.getMessage()
+        assert secret not in msg
+        assert "REDACTED" in msg
+        assert (LITELLM_TRUNCATED_PAYLOAD_FIELD in msg) is expect_summary

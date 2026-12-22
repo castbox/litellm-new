@@ -393,7 +393,7 @@ class TestEmptyResponseHandling:
                 raise AssertionError("__len__ must not be called")
 
         boom_msg, _ = trigger(_BoomObject())
-        assert "_BoomObject" in boom_msg
+        assert "<object>" in boom_msg
 
         class _EvilDict(dict):
             def __repr__(self) -> str:
@@ -403,7 +403,7 @@ class TestEmptyResponseHandling:
                 raise AssertionError("subclass __len__ must not be called")
 
         evil_msg, _ = trigger(_EvilDict(a=1))
-        assert "_EvilDict" in evil_msg
+        assert "<object>" in evil_msg
 
         control_msg, _ = trigger("\x00" * 2500)
         assert len(control_msg) < 2300
@@ -411,3 +411,70 @@ class TestEmptyResponseHandling:
         ellipsis_msg, _ = trigger("wait ... ok")
         assert "wait ... ok" in ellipsis_msg
         assert "[truncated" not in ellipsis_msg
+
+    def test_sync_parse_exception_wrapping_bounds_oversized_exception_and_memory(self) -> None:
+        import tracemalloc
+
+        openai_chat: Final = OpenAIChatCompletion()
+        huge_error: Final = ValueError("parse boom " + ("x" * (8 * 1024 * 1024)))
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.side_effect = huge_error
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+
+        tracemalloc.start()
+        try:
+            with pytest.raises(Exception) as exc_info:
+                openai_chat.make_sync_openai_chat_completion_request(
+                    openai_client=mock_client,
+                    data={"messages": [{"role": "user", "content": "test"}]},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        msg: Final = str(exc_info.value)
+        assert len(msg) < 2500
+        assert peak < 512 * 1024
+        assert "ValueError" in msg
+
+    def test_format_safe_error_preview_max_chars_and_metaclass_safety(self) -> None:
+        from litellm.litellm_core_utils.secret_redaction import format_safe_error_preview
+
+        class _ExplodingMeta(type):
+            def __eq__(cls, other: object) -> bool:
+                raise AssertionError("metaclass __eq__ must not be called")
+
+        class _MetaObj(metaclass=_ExplodingMeta):
+            pass
+
+        long_name_cls: Final = type("X" * 20_000, (), {})
+        samples: Final = (
+            None,
+            True,
+            12345,
+            1 << 2048,
+            3.14,
+            "hello world",
+            "x" * 20_000,
+            b"secret-bytes" * 10,
+            bytearray(b"secret-bytes" * 10),
+            {"a": 1},
+            [1, 2, 3],
+            (1, 2),
+            {1, 2},
+            frozenset({1, 2}),
+            _MetaObj(),
+            long_name_cls(),
+        )
+        for max_chars in (-5, 0, 1, 12):
+            expected_cap: Final = max(0, max_chars)
+            for sample in samples:
+                rendered = format_safe_error_preview(sample, max_chars=max_chars)
+                assert len(rendered) <= expected_cap
+        assert len(format_safe_error_preview(long_name_cls())) <= 2048

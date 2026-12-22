@@ -95,7 +95,7 @@ MAX_FULL_REDACTION_CHARS: Final = 16384
 _MAX_SAFE_INT_BITS: Final = 1024
 
 
-def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
+def _raw_safe_error_preview(value: object, max_chars: int) -> str:
     value_type: Final = type(value)
     if value is None:
         return "None"
@@ -117,12 +117,45 @@ def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
             return rendered
         suffix: Final = f"... [truncated, total {len(text)} chars]"
         budget: Final = max_chars - len(suffix)
-        return f"{rendered[:budget]}{suffix}" if budget > 0 else f"<str, total {len(text)} chars, redacted>"[:max_chars]
-    if value_type is bytes or value_type is bytearray:
-        return f"<{value_type.__name__}, total {len(value)} bytes, redacted> [truncated]"
-    if value_type in (dict, list, tuple, set, frozenset):
-        return f"<{value_type.__name__}, len={len(value)}> [truncated {value_type.__name__}]"
-    return f"<{value_type.__name__}>"
+        return f"{rendered[:budget]}{suffix}" if budget > 0 else f"<str, total {len(text)} chars, redacted>"
+    if value_type is bytes:
+        return f"<bytes, total {len(value)} bytes, redacted> [truncated]"
+    if value_type is bytearray:
+        return f"<bytearray, total {len(value)} bytes, redacted> [truncated]"
+    if value_type is dict:
+        return f"<dict, len={len(value)}> [truncated dict]"
+    if value_type is list:
+        return f"<list, len={len(value)}> [truncated list]"
+    if value_type is tuple:
+        return f"<tuple, len={len(value)}> [truncated tuple]"
+    if value_type is set:
+        return f"<set, len={len(value)}> [truncated set]"
+    if value_type is frozenset:
+        return f"<frozenset, len={len(value)}> [truncated frozenset]"
+    return "<object>"
+
+
+def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
+    if max_chars <= 0:
+        return ""
+    preview: Final = _raw_safe_error_preview(value, max_chars)
+    return preview if len(preview) <= max_chars else preview[:max_chars]
+
+
+def format_safe_exception_summary(exc: BaseException, *, max_chars: int = 2048) -> str:
+    if max_chars <= 0:
+        return ""
+    exc_type: Final = type(exc)
+    type_label: Final = exc_type.__name__ if type(exc_type) is type and exc_type.__module__ == "builtins" else "Exception"
+    args: Final = exc.args
+    if type(args) is tuple and len(args) == 1:
+        prefix: Final = f"{type_label}("
+        inner_budget: Final = max_chars - len(prefix) - 1
+        if inner_budget > 0:
+            inner: Final = format_safe_error_preview(args[0], max_chars=inner_budget)
+            rendered: Final = f"{prefix}{inner})"
+            return rendered if len(rendered) <= max_chars else rendered[:max_chars]
+    return type_label if len(type_label) <= max_chars else type_label[:max_chars]
 
 
 def python_redact_string(value: str) -> str:

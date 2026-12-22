@@ -493,24 +493,26 @@ def _sort_processed_sets(original: object, processed: object) -> object:
 
 def _redacted_oversized_summary(total_chars: int, text_limit: int) -> str:
     summary: Final = f"{REDACTED} {_stdout_truncation_marker(total_chars)}"
-    return summary if len(summary) <= text_limit else REDACTED[:text_limit]
+    if text_limit <= 0 or len(summary) <= text_limit:
+        return summary
+    return REDACTED[:text_limit]
 
 
-def _process_structured_leaf(
-    key: str | None,
+def _process_bounded_text(
     text: str,
     *,
+    key: str | None,
     redact: bool,
     base64_limit: int,
     text_limit: int,
 ) -> str:
-    if not redact:
-        return text
-    collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
-    if 0 < text_limit < len(collapsed) and len(collapsed) > MAX_FULL_REDACTION_CHARS:
-        return _redacted_oversized_summary(len(collapsed), text_limit)
-    scrubbed: Final = python_redact_structured_value(key, collapsed)
-    return _truncate_for_stdout_log(scrubbed, text_limit) if 0 < text_limit < len(scrubbed) else scrubbed
+    if redact and len(text) > MAX_FULL_REDACTION_CHARS:
+        return _redacted_oversized_summary(len(text), text_limit)
+    scrubbed: Final = (
+        (python_redact_string(text) if key is None else python_redact_structured_value(key, text)) if redact else text
+    )
+    collapsed: Final = _collapse_base64_runs(scrubbed, base64_limit) if base64_limit > 0 else scrubbed
+    return _truncate_for_stdout_log(collapsed, text_limit) if 0 < text_limit < len(collapsed) else collapsed
 
 
 def _python_process_diagnostic(
@@ -522,20 +524,21 @@ def _python_process_diagnostic(
     base64_limit: int,
     text_limit: int,
 ) -> tuple[str, str | None, str | None, tuple[str, ...], bool]:
-    def process_text(text: str) -> str:
-        collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
-        if redact and 0 < text_limit < len(collapsed) and len(collapsed) > MAX_FULL_REDACTION_CHARS:
-            return _redacted_oversized_summary(len(collapsed), text_limit)
-        scrubbed: Final = python_redact_string(collapsed) if redact else collapsed
-        return _truncate_for_stdout_log(scrubbed, text_limit) if 0 < text_limit < len(scrubbed) else scrubbed
-
-    processed_message: Final = process_text(message)
-    processed_exception: Final = process_text(exception) if exception is not None else None
-    processed_stack: Final = process_text(stack) if stack is not None else None
+    processed_message: Final = _process_bounded_text(
+        message, key=None, redact=redact, base64_limit=base64_limit, text_limit=text_limit
+    )
+    processed_exception: Final = (
+        _process_bounded_text(exception, key=None, redact=redact, base64_limit=base64_limit, text_limit=text_limit)
+        if exception is not None
+        else None
+    )
+    processed_stack: Final = (
+        _process_bounded_text(stack, key=None, redact=redact, base64_limit=base64_limit, text_limit=text_limit)
+        if stack is not None
+        else None
+    )
     processed_leaves: Final = tuple(
-        _process_structured_leaf(
-            key, text, redact=redact, base64_limit=base64_limit, text_limit=text_limit
-        )
+        _process_bounded_text(text, key=key, redact=redact, base64_limit=base64_limit, text_limit=text_limit)
         for key, text in leaves
     )
     changed: Final = (
@@ -636,7 +639,7 @@ def _redact_json_record(value: object, *, base64_limit: int = 0, text_limit: int
 
     def redact_leaves() -> tuple[str, ...]:
         return tuple(
-            _process_structured_leaf(key, text, redact=True, base64_limit=base64_limit, text_limit=text_limit)
+            _process_bounded_text(text, key=key, redact=True, base64_limit=base64_limit, text_limit=text_limit)
             for key, text in leaves
         )
 

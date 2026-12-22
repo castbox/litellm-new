@@ -81,16 +81,16 @@ impl Processor {
         leaves_in: &[(Option<&str>, &str)],
         policy: Policy,
     ) -> Result<DiagnosticOutput> {
-        let message = self.process_text(message_in, policy)?;
+        let message = self.process_bounded(None, message_in, policy)?;
         let exception = exception_in
-            .map(|text| self.process_text(text, policy))
+            .map(|text| self.process_bounded(None, text, policy))
             .transpose()?;
         let stack = stack_in
-            .map(|text| self.process_text(text, policy))
+            .map(|text| self.process_bounded(None, text, policy))
             .transpose()?;
         let leaves = leaves_in
             .iter()
-            .map(|(key, text)| self.process_leaf(*key, text, policy))
+            .map(|(key, text)| self.process_bounded(*key, text, policy))
             .collect::<Result<Vec<_>>>()?;
         let changed = message != message_in
             || exception.as_deref() != exception_in
@@ -115,65 +115,32 @@ impl Processor {
             .collect()
     }
 
-    fn process_text(&self, text: &str, policy: Policy) -> Result<String> {
-        let collapsed = if policy.base64_limit > 0 {
-            collapse_base64(text, policy.base64_limit as usize)
+    fn process_bounded(&self, key: Option<&str>, text: &str, policy: Policy) -> Result<String> {
+        if policy.redact && exceeds_full_redaction_limit(text) {
+            let length = char_count(text);
+            return Ok(redacted_oversized_summary(length, policy.text_limit));
+        }
+        let scrubbed: Cow<'_, str> = if policy.redact {
+            Cow::Owned(match key {
+                Some(key_name) => self.redact_structured_text(Some(key_name), text)?,
+                None => self.redact_text(text)?,
+            })
         } else {
             Cow::Borrowed(text)
         };
-        if policy.redact && policy.text_limit > 0 {
-            let text_limit = policy.text_limit as usize;
-            if collapsed.len() > text_limit {
-                let length = char_count(&collapsed);
-                if length > text_limit && length > MAX_FULL_REDACTION_CHARS {
-                    return Ok(redacted_oversized_summary(length, text_limit));
-                }
-            }
-        }
-        let redacted = if policy.redact {
-            self.redact_text(&collapsed)?
-        } else {
-            collapsed.into_owned()
-        };
-        Ok(
-            if policy.text_limit > 0
-                && redacted.len() > policy.text_limit as usize
-                && char_count(&redacted) > policy.text_limit as usize
-            {
-                truncate_text(&redacted, policy.text_limit as usize)
-            } else {
-                redacted
-            },
-        )
-    }
-
-    fn process_leaf(&self, key: Option<&str>, text: &str, policy: Policy) -> Result<String> {
-        if !policy.redact {
-            return Ok(text.to_owned());
-        }
         let collapsed = if policy.base64_limit > 0 {
-            collapse_base64(text, policy.base64_limit as usize)
+            collapse_base64(&scrubbed, policy.base64_limit as usize)
         } else {
-            Cow::Borrowed(text)
+            scrubbed
         };
-        if policy.text_limit > 0 {
-            let text_limit = policy.text_limit as usize;
-            if collapsed.len() > text_limit {
-                let length = char_count(&collapsed);
-                if length > text_limit && length > MAX_FULL_REDACTION_CHARS {
-                    return Ok(redacted_oversized_summary(length, text_limit));
-                }
-            }
-        }
-        let redacted = self.redact_structured_text(key, &collapsed)?;
         Ok(
             if policy.text_limit > 0
-                && redacted.len() > policy.text_limit as usize
-                && char_count(&redacted) > policy.text_limit as usize
+                && collapsed.len() > policy.text_limit as usize
+                && char_count(&collapsed) > policy.text_limit as usize
             {
-                truncate_text(&redacted, policy.text_limit as usize)
+                truncate_text(&collapsed, policy.text_limit as usize)
             } else {
-                redacted
+                collapsed.into_owned()
             },
         )
     }
@@ -222,11 +189,22 @@ impl Processor {
     }
 }
 
-fn redacted_oversized_summary(total_chars: usize, limit: usize) -> String {
+fn exceeds_full_redaction_limit(text: &str) -> bool {
+    if text.len() <= MAX_FULL_REDACTION_CHARS {
+        return false;
+    }
+    if text.len() > MAX_FULL_REDACTION_CHARS * 4 {
+        return true;
+    }
+    char_count(text) > MAX_FULL_REDACTION_CHARS
+}
+
+fn redacted_oversized_summary(total_chars: usize, text_limit: i64) -> String {
     let summary = format!("{REDACTED} {}", marker(total_chars));
-    if summary.len() <= limit {
+    if text_limit <= 0 || summary.len() <= text_limit as usize {
         summary
     } else {
+        let limit = text_limit as usize;
         REDACTED[..REDACTED.len().min(limit)].to_owned()
     }
 }
