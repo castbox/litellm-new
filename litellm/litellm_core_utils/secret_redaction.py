@@ -8,6 +8,7 @@ secrets from strings without depending on the logging-configuration module.
 
 import builtins
 import re
+from collections.abc import Sized
 from typing import Final
 
 from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
@@ -96,44 +97,57 @@ MAX_FULL_REDACTION_CHARS: Final = 16384
 _MAX_SAFE_INT_BITS: Final = 1024
 
 
+def _preview_safe_str(text: str, max_chars: int) -> str:
+    if not text:
+        return "''"
+    if len(text) > MAX_FULL_REDACTION_CHARS:
+        return f"<oversized str, redacted> [truncated, total {len(text)} chars]"
+    rendered: Final = repr(redact_string(text))
+    if len(rendered) <= max_chars:
+        return rendered
+    suffix: Final = f"... [truncated, total {len(text)} chars]"
+    budget: Final = max_chars - len(suffix)
+    return f"{rendered[:budget]}{suffix}" if budget > 0 else f"<str, total {len(text)} chars, redacted>"
+
+
+def _builtin_container_label(value_type: type[object]) -> str | None:
+    if value_type is dict:
+        return "dict"
+    if value_type is list:
+        return "list"
+    if value_type is tuple:
+        return "tuple"
+    if value_type is set:
+        return "set"
+    if value_type is frozenset:
+        return "frozenset"
+    return None
+
+
+def _preview_safe_container_or_bytes(value: object) -> str | None:
+    if type(value) is bytes:
+        return f"<bytes, total {len(value)} bytes, redacted> [truncated]"
+    if type(value) is bytearray:
+        return f"<bytearray, total {len(value)} bytes, redacted> [truncated]"
+    label: Final = _builtin_container_label(type(value))
+    if label is not None and isinstance(value, Sized):
+        return f"<{label}, len={len(value)}> [truncated {label}]"
+    return None
+
+
 def _raw_safe_error_preview(value: object, max_chars: int) -> str:
-    value_type: Final = type(value)
     if value is None:
         return "None"
-    if value_type is bool:
+    if type(value) is bool:
         return "True" if value else "False"
-    if value_type is int:
-        int_val: Final = int(value)
-        return repr(int_val) if int_val.bit_length() <= _MAX_SAFE_INT_BITS else f"<int, bits={int_val.bit_length()}>"
-    if value_type is float:
+    if type(value) is int:
+        return repr(value) if value.bit_length() <= _MAX_SAFE_INT_BITS else f"<int, bits={value.bit_length()}>"
+    if type(value) is float:
         return repr(value)
-    if value_type is str:
-        text: Final = str(value)
-        if not text:
-            return "''"
-        if len(text) > MAX_FULL_REDACTION_CHARS:
-            return f"<oversized str, redacted> [truncated, total {len(text)} chars]"
-        rendered: Final = repr(redact_string(text))
-        if len(rendered) <= max_chars:
-            return rendered
-        suffix: Final = f"... [truncated, total {len(text)} chars]"
-        budget: Final = max_chars - len(suffix)
-        return f"{rendered[:budget]}{suffix}" if budget > 0 else f"<str, total {len(text)} chars, redacted>"
-    if value_type is bytes:
-        return f"<bytes, total {len(value)} bytes, redacted> [truncated]"
-    if value_type is bytearray:
-        return f"<bytearray, total {len(value)} bytes, redacted> [truncated]"
-    if value_type is dict:
-        return f"<dict, len={len(value)}> [truncated dict]"
-    if value_type is list:
-        return f"<list, len={len(value)}> [truncated list]"
-    if value_type is tuple:
-        return f"<tuple, len={len(value)}> [truncated tuple]"
-    if value_type is set:
-        return f"<set, len={len(value)}> [truncated set]"
-    if value_type is frozenset:
-        return f"<frozenset, len={len(value)}> [truncated frozenset]"
-    return "<object>"
+    if type(value) is str:
+        return _preview_safe_str(value, max_chars)
+    container_preview: Final = _preview_safe_container_or_bytes(value)
+    return container_preview if container_preview is not None else "<object>"
 
 
 def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
@@ -155,12 +169,16 @@ def _safe_exception_type_label(exc_type: type[BaseException]) -> str:
     return name if getattr(builtins, name, None) is exc_type else "Exception"
 
 
+def _raw_exception_args(exc: BaseException) -> tuple[object, ...]:
+    return BaseException.args.__get__(exc, BaseException)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # typeshed types BaseException.args as tuple instead of getset_descriptor
+
+
 def format_safe_exception_summary(exc: BaseException, *, max_chars: int = 2048) -> str:
     if max_chars <= 0:
         return ""
     type_label: Final = _safe_exception_type_label(type(exc))
-    args: Final = BaseException.args.__get__(exc, BaseException)
-    if type(args) is tuple and len(args) == 1:
+    args: Final = _raw_exception_args(exc)
+    if len(args) == 1:
         prefix: Final = f"{type_label}("
         inner_budget: Final = max_chars - len(prefix) - 1
         if inner_budget > 0:

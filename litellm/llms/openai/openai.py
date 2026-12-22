@@ -421,8 +421,10 @@ def _build_parse_error(
 
 def _parse_chat_completion_response(
     raw_response: LegacyAPIResponse[ChatCompletion], *, is_stream: bool
-) -> tuple[dict, BaseModel]:
-    headers: Final = dict(raw_response.headers) if hasattr(raw_response, "headers") else {}
+) -> ChatCompletion:
+    raw_headers: Final[Mapping[str, object] | None] = (
+        raw_response.headers if hasattr(raw_response, "headers") else None
+    )
     try:
         response: Final = raw_response.parse()
     except OpenAIError:
@@ -432,11 +434,11 @@ def _parse_chat_completion_response(
         status_code: Final = raw_status if isinstance(raw_status, int) and 400 <= raw_status < 600 else 500
         err_response: Final = getattr(e, "response", None)
         source_headers: Final = (
-            err_response.headers if err_response is not None and hasattr(err_response, "headers") else headers
+            err_response.headers if err_response is not None and hasattr(err_response, "headers") else raw_headers
         )
         raise _build_parse_error(e, raw_response, status_code=status_code, headers=source_headers) from None
-    except Exception as e:
-        raise _build_parse_error(e, raw_response, status_code=500, headers=headers) from None
+    except Exception as e:  # noqa: BLE001  # Bound arbitrary SDK parse errors before traceback formatting
+        raise _build_parse_error(e, raw_response, status_code=500, headers=raw_headers) from None
     if not is_stream and not hasattr(response, "model_dump"):
         raise OpenAIError(
             status_code=500,
@@ -445,9 +447,9 @@ def _parse_chat_completion_response(
                 f"Received: {format_safe_error_preview(response)}. "
                 "Check the reverse proxy or model server configuration."
             ),
-            headers=provider_request_id_headers(headers),
+            headers=provider_request_id_headers(raw_headers),
         )
-    return headers, response
+    return response
 
 
 class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
@@ -599,6 +601,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         """
         start_time: Final = time.time()
         try:
+            is_stream: Final = bool(data.get("stream"))
             body, options = _request_without_sdk_transform(data, timeout)
             raw_response = _raw_chat_response(
                 await openai_aclient.post(
@@ -606,11 +609,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     body=body,
                     cast_to=ChatCompletion,
                     options=options,
-                    stream=bool(data.get("stream")),
+                    stream=is_stream,
                     stream_cls=AsyncStream[ChatCompletionChunk],
                 )
             )
-            return _parse_chat_completion_response(raw_response, is_stream=bool(data.get("stream")))
+            response: Final = _parse_chat_completion_response(raw_response, is_stream=is_stream)
+            headers: Final = dict(raw_response.headers) if hasattr(raw_response, "headers") else {}
+            return headers, response
         except openai.APITimeoutError as e:
             end_time = time.time()
             time_delta: Final = round(end_time - start_time, 2)
@@ -635,6 +640,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         - call chat.completions.create by default
         """
         try:
+            is_stream: Final = bool(data.get("stream"))
             body, options = _request_without_sdk_transform(data, timeout)
             raw_response = _raw_chat_response(
                 openai_client.post(
@@ -642,11 +648,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     body=body,
                     cast_to=ChatCompletion,
                     options=options,
-                    stream=bool(data.get("stream")),
+                    stream=is_stream,
                     stream_cls=Stream[ChatCompletionChunk],
                 )
             )
-            return _parse_chat_completion_response(raw_response, is_stream=bool(data.get("stream")))
+            response: Final = _parse_chat_completion_response(raw_response, is_stream=is_stream)
+            headers: Final = dict(raw_response.headers) if hasattr(raw_response, "headers") else {}
+            return headers, response
         except openai.BadRequestError as e:
             if not is_output_token_limit_error(e):
                 raise
@@ -1125,8 +1133,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 error_headers = getattr(e, "headers", None)
                 if error_headers is None and exception_response:
                     error_headers = getattr(exception_response, "headers", None)
-                raw_message: Final = getattr(e, "message", None)
-                message = raw_message if isinstance(raw_message, str) else str(e)
+                message = (
+                    raw_message
+                    if isinstance(raw_message := getattr(e, "message", None), str)
+                    else str(e)
+                )
 
                 raise OpenAIError(
                     status_code=status_code,
