@@ -32,6 +32,7 @@ from litellm.files.types import FileContentStreamingResult
 from litellm.litellm_core_utils.chat_completion_agentic_loop import refuse_a_call_the_choice_excludes
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
 from litellm.litellm_core_utils.logging_utils import speech_request_body, track_llm_api_timing
 from litellm.litellm_core_utils.secret_redaction import format_safe_error_preview, format_safe_exception_summary
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -401,6 +402,23 @@ def _request_without_sdk_transform(
     return body, options
 
 
+def _build_parse_error(
+    exc: BaseException,
+    raw_response: object,
+    *,
+    status_code: int,
+    headers: Mapping[str, object] | None,
+) -> OpenAIError:
+    return OpenAIError(
+        status_code=status_code,
+        message=(
+            f"error - {format_safe_exception_summary(exc)}, "
+            f"Received response - {format_safe_error_preview(raw_response)}"
+        ),
+        headers=provider_request_id_headers(headers),
+    )
+
+
 def _parse_chat_completion_response(
     raw_response: LegacyAPIResponse[ChatCompletion], *, is_stream: bool
 ) -> tuple[dict, BaseModel]:
@@ -409,23 +427,16 @@ def _parse_chat_completion_response(
         response: Final = raw_response.parse()
     except OpenAIError:
         raise
-    except Exception as e:
-        raw_status: Final = getattr(e, "status_code", None) if isinstance(e, openai.APIError) else None
+    except openai.APIError as e:
+        raw_status: Final = getattr(e, "status_code", None)
         status_code: Final = raw_status if isinstance(raw_status, int) and 400 <= raw_status < 600 else 500
-        err_response: Final = getattr(e, "response", None) if isinstance(e, openai.APIError) else None
-        err_headers: Final = (
-            dict(err_response.headers)
-            if err_response is not None and hasattr(err_response, "headers")
-            else (headers or None)
+        err_response: Final = getattr(e, "response", None)
+        source_headers: Final = (
+            err_response.headers if err_response is not None and hasattr(err_response, "headers") else headers
         )
-        raise OpenAIError(
-            status_code=status_code,
-            message=(
-                f"error - {format_safe_exception_summary(e)}, "
-                f"Received response - {format_safe_error_preview(raw_response)}"
-            ),
-            headers=err_headers,
-        ) from None
+        raise _build_parse_error(e, raw_response, status_code=status_code, headers=source_headers) from None
+    except Exception as e:
+        raise _build_parse_error(e, raw_response, status_code=500, headers=headers) from None
     if not is_stream and not hasattr(response, "model_dump"):
         raise OpenAIError(
             status_code=500,
@@ -434,7 +445,7 @@ def _parse_chat_completion_response(
                 f"Received: {format_safe_error_preview(response)}. "
                 "Check the reverse proxy or model server configuration."
             ),
-            headers=headers or None,
+            headers=provider_request_id_headers(headers),
         )
     return headers, response
 

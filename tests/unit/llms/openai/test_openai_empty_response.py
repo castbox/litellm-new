@@ -2,14 +2,51 @@
 Test for issue #17209: Clearer error when LLM endpoint returns empty response
 """
 
+import contextlib
+import json
+import traceback
+import tracemalloc
+from collections.abc import AsyncIterator, Callable
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import openai
 import pytest
 from openai._legacy_response import LegacyAPIResponse
 
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.openai import OpenAIChatCompletion
+
+
+@contextlib.asynccontextmanager
+async def _mock_sdk_clients(
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    strict: bool = False,
+) -> AsyncIterator[tuple[openai.OpenAI, openai.AsyncOpenAI]]:
+    sync_http: Final = httpx.Client(transport=httpx.MockTransport(handler))
+    async_http: Final = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        yield (
+            openai.OpenAI(
+                api_key="sk-test",
+                base_url="https://mock.openai.local/v1",
+                http_client=sync_http,
+                max_retries=0,
+                _strict_response_validation=strict,
+            ),
+            openai.AsyncOpenAI(
+                api_key="sk-test",
+                base_url="https://mock.openai.local/v1",
+                http_client=async_http,
+                max_retries=0,
+                _strict_response_validation=strict,
+            ),
+        )
+    finally:
+        sync_http.close()
+        await async_http.aclose()
 
 
 class TestEmptyResponseHandling:
@@ -237,12 +274,9 @@ class TestEmptyResponseHandling:
         assert "sk-bound" not in sk_message
         assert "REDACTED" in sk_message
 
-        pem_body: Final = ("MIIEowIBAAKCAQEAsecretpemchunk\n" * 800)
+        pem_body: Final = "MIIEowIBAAKCAQEAsecretpemchunk\n" * 800
         straddling_pem_payload: Final = (
-            ("x " * 950)
-            + "-----BEGIN RSA PRIVATE KEY-----\n"
-            + pem_body
-            + "-----END RSA PRIVATE KEY-----"
+            ("x " * 950) + "-----BEGIN RSA PRIVATE KEY-----\n" + pem_body + "-----END RSA PRIVATE KEY-----"
         )
         mock_raw_response.parse.return_value = straddling_pem_payload
 
@@ -725,168 +759,262 @@ class TestEmptyResponseHandling:
         assert exc_info.value.body == {"error": {"message": "rate limited"}}
 
     @pytest.mark.asyncio
-    async def test_real_openai_sdk_mock_transport_sync_and_async_error_semantics(self) -> None:
-        import json
-        import traceback
-
-        import httpx
-        import openai
-
+    async def test_sdk_mock_transport_valid_http_200_sync_and_async(self) -> None:
         openai_chat: Final = OpenAIChatCompletion()
-        secret_marker: Final = "MOCKSDK_SECRET_TOKEN_123456"
         valid_body: Final = json.dumps(
             {
                 "id": "chatcmpl-ok",
                 "object": "chat.completion",
                 "created": 1700000000,
                 "model": "gpt-4o",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
-                ],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             }
         )
 
-        def make_clients(
-            handler: object, *, strict: bool = False
-        ) -> tuple[openai.OpenAI, openai.AsyncOpenAI]:
-            from collections.abc import Callable
-            from typing import cast
-
-            transport_handler: Final = cast("Callable[[httpx.Request], httpx.Response]", handler)
-            sync_http: Final = httpx.Client(transport=httpx.MockTransport(transport_handler))
-            async_http: Final = httpx.AsyncClient(transport=httpx.MockTransport(transport_handler))
-            return (
-                openai.OpenAI(
-                    api_key="sk-test",
-                    base_url="https://mock.openai.local/v1",
-                    http_client=sync_http,
-                    max_retries=0,
-                    _strict_response_validation=strict,
-                ),
-                openai.AsyncOpenAI(
-                    api_key="sk-test",
-                    base_url="https://mock.openai.local/v1",
-                    http_client=async_http,
-                    max_retries=0,
-                    _strict_response_validation=strict,
-                ),
-            )
-
-        # 1. Valid HTTP 200 JSON passes through
-        sync_ok, async_ok = make_clients(
-            lambda req: httpx.Response(
+        async with _mock_sdk_clients(
+            lambda _req: httpx.Response(
                 200,
                 headers={"content-type": "application/json", "x-request-id": "req_ok"},
                 text=valid_body,
             )
-        )
-        ok_headers, ok_resp = openai_chat.make_sync_openai_chat_completion_request(
-            openai_client=sync_ok,
-            data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-            timeout=30,
-            logging_obj=MagicMock(),
-        )
-        assert ok_headers["x-request-id"] == "req_ok"
-        assert ok_resp.model_dump()["id"] == "chatcmpl-ok"
-        aok_headers, aok_resp = await openai_chat.make_openai_chat_completion_request(
-            openai_aclient=async_ok,
-            data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-            timeout=30,
-            logging_obj=MagicMock(),
-        )
-        assert aok_headers["x-request-id"] == "req_ok"
-        assert aok_resp.model_dump()["id"] == "chatcmpl-ok"
+        ) as (sync_client, async_client):
+            ok_headers, ok_resp = openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=sync_client,
+                data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+            assert ok_headers["x-request-id"] == "req_ok"
+            assert ok_resp.model_dump()["id"] == "chatcmpl-ok"
 
-        # 2. HTTP 200 invalid response with strict_response_validation=True preserves headers and maps to 500
+            aok_headers, aok_resp = await openai_chat.make_openai_chat_completion_request(
+                openai_aclient=async_client,
+                data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+            assert aok_headers["x-request-id"] == "req_ok"
+            assert aok_resp.model_dump()["id"] == "chatcmpl-ok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("strict", (True, False), ids=("strict_validation", "non_strict"))
+    async def test_sdk_mock_transport_invalid_http_200_filters_headers_and_redacts(self, strict: bool) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        secret_marker: Final = "MOCKSDK_SECRET_TOKEN_123456"
         oversized_invalid: Final = f"password={secret_marker} " + ("bad-sse-line\n" * 200_000)
-        sync_strict, async_strict = make_clients(
-            lambda req: httpx.Response(
-                200,
-                headers={"content-type": "text/plain", "x-request-id": "req_strict_200"},
-                text=oversized_invalid,
-            ),
-            strict=True,
-        )
-        try:
-            openai_chat.make_sync_openai_chat_completion_request(
-                openai_client=sync_strict,
-                data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-                timeout=30,
-                logging_obj=MagicMock(),
-            )
-            pytest.fail("expected OpenAIError")
-        except OpenAIError as exc:
-            tb = traceback.format_exc()
-            assert exc.status_code == 500
-            assert exc.headers is not None
-            assert exc.headers.get("x-request-id") == "req_strict_200"
-            assert secret_marker not in str(exc)
-            assert secret_marker not in tb
-            assert len(str(exc)) < 2500
-            assert len(tb) < 8192
+        upstream_headers: Final = {
+            "x-request-id": "req_strict_200",
+            "set-cookie": "session=secret-cookie",
+            "authorization": "Bearer secret-upstream-bearer",
+            "x-api-key": "sk-upstream-secret-key",
+            "x-internal-token": "internal-secret-token",
+            "content-type": "text/plain",
+            "content-length": str(len(oversized_invalid)),
+        }
 
-        try:
-            await openai_chat.make_openai_chat_completion_request(
-                openai_aclient=async_strict,
-                data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
-                timeout=30,
-                logging_obj=MagicMock(),
-            )
-            pytest.fail("expected OpenAIError")
-        except OpenAIError as exc:
-            tb = traceback.format_exc()
-            assert exc.status_code == 500
-            assert exc.headers is not None
-            assert exc.headers.get("x-request-id") == "req_strict_200"
-            assert secret_marker not in str(exc)
-            assert secret_marker not in tb
-            assert len(str(exc)) < 2500
+        async with _mock_sdk_clients(
+            lambda _req: httpx.Response(200, headers=upstream_headers, text=oversized_invalid),
+            strict=strict,
+        ) as (sync_client, async_client):
+            try:
+                openai_chat.make_sync_openai_chat_completion_request(
+                    openai_client=sync_client,
+                    data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+                pytest.fail("expected OpenAIError")
+            except OpenAIError as sync_exc:
+                sync_tb: Final = traceback.format_exc()
+                assert sync_exc.status_code == 500
+                assert sync_exc.headers is not None
+                assert dict(sync_exc.headers) == {"x-request-id": "req_strict_200"}
+                assert secret_marker not in str(sync_exc)
+                assert secret_marker not in sync_tb
+                assert len(str(sync_exc)) < 2500
+                assert len(sync_tb) < 8192
 
-        # 3. HTTP 400/401/429/500 preserve SDK exception classes and headers
-        for code, expected_cls in (
+            try:
+                await openai_chat.make_openai_chat_completion_request(
+                    openai_aclient=async_client,
+                    data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+                pytest.fail("expected OpenAIError")
+            except OpenAIError as async_exc:
+                async_tb: Final = traceback.format_exc()
+                assert async_exc.status_code == 500
+                assert async_exc.headers is not None
+                assert dict(async_exc.headers) == {"x-request-id": "req_strict_200"}
+                assert secret_marker not in str(async_exc)
+                assert secret_marker not in async_tb
+                assert len(str(async_exc)) < 2500
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_code,expected_cls",
+        (
             (400, openai.BadRequestError),
             (401, openai.AuthenticationError),
             (429, openai.RateLimitError),
             (500, openai.InternalServerError),
-        ):
-            s_client, a_client = make_clients(
-                lambda req, c=code: httpx.Response(
-                    c,
-                    headers={"content-type": "application/json", "x-request-id": f"req_{c}"},
-                    json={"error": {"message": f"err {c}"}},
-                )
+        ),
+        ids=("400", "401", "429", "500"),
+    )
+    async def test_sdk_mock_transport_http_error_classification(
+        self,
+        status_code: int,
+        expected_cls: type[openai.APIStatusError],
+    ) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        async with _mock_sdk_clients(
+            lambda _req: httpx.Response(
+                status_code,
+                headers={"content-type": "application/json", "x-request-id": f"req_{status_code}"},
+                json={"error": {"message": f"err {status_code}"}},
             )
+        ) as (sync_client, async_client):
             with pytest.raises(expected_cls) as s_err:
                 openai_chat.make_sync_openai_chat_completion_request(
-                    openai_client=s_client,
+                    openai_client=sync_client,
                     data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
                     timeout=30,
                     logging_obj=MagicMock(),
                 )
-            assert s_err.value.response.headers["x-request-id"] == f"req_{code}"
+            assert s_err.value.response.headers["x-request-id"] == f"req_{status_code}"
+
             with pytest.raises(expected_cls) as a_err:
                 await openai_chat.make_openai_chat_completion_request(
-                    openai_aclient=a_client,
+                    openai_aclient=async_client,
                     data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
                     timeout=30,
                     logging_obj=MagicMock(),
                 )
-            assert a_err.value.response.headers["x-request-id"] == f"req_{code}"
+            assert a_err.value.response.headers["x-request-id"] == f"req_{status_code}"
 
-        # 4. SDK Timeout preserves APITimeoutError
+    @pytest.mark.asyncio
+    async def test_sdk_mock_transport_timeout_preserves_api_timeout_error(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+
         def raise_timeout(req: httpx.Request) -> httpx.Response:
             raise httpx.ReadTimeout("timed out", request=req)
 
-        _, a_timeout = make_clients(raise_timeout)
-        with pytest.raises(openai.APITimeoutError) as t_err:
-            await openai_chat.make_openai_chat_completion_request(
-                openai_aclient=a_timeout,
-                data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+        async with _mock_sdk_clients(raise_timeout) as (_sync_client, async_client):
+            with pytest.raises(openai.APITimeoutError) as t_err:
+                await openai_chat.make_openai_chat_completion_request(
+                    openai_aclient=async_client,
+                    data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+            assert "timeout value=30" in t_err.value.message
+
+    @pytest.mark.asyncio
+    async def test_parse_exception_filters_sensitive_headers_and_returns_none_without_request_id(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        raw_with_headers: Final = MagicMock(spec=LegacyAPIResponse)
+        raw_with_headers.headers = {
+            "x-request-id": "req_parse_err",
+            "set-cookie": "session=secret",
+            "authorization": "Bearer secret",
+            "x-api-key": "sk-secret",
+            "x-internal-token": "internal",
+            "content-type": "application/json",
+            "content-length": "999",
+        }
+        raw_with_headers.parse.side_effect = ValueError("bad json")
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = raw_with_headers
+
+        with pytest.raises(OpenAIError) as exc_with_id:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "hi"}]},
                 timeout=30,
                 logging_obj=MagicMock(),
             )
-        assert "timeout value=30" in t_err.value.message
+        assert exc_with_id.value.headers is not None
+        assert dict(exc_with_id.value.headers) == {"x-request-id": "req_parse_err"}
+
+        raw_no_id: Final = MagicMock(spec=LegacyAPIResponse)
+        raw_no_id.headers = {"set-cookie": "session=secret", "x-internal-token": "internal"}
+        raw_no_id.parse.side_effect = ValueError("bad json")
+        mock_aclient: Final = MagicMock()
+        mock_aclient.post = AsyncMock(return_value=raw_no_id)
+
+        with pytest.raises(OpenAIError) as exc_no_id:
+            await openai_chat.make_openai_chat_completion_request(
+                openai_aclient=mock_aclient,
+                data={"messages": [{"role": "user", "content": "hi"}], "stream": False},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+        assert exc_no_id.value.headers is None
+
+    @pytest.mark.asyncio
+    async def test_parse_exception_custom_class_getattribute_never_invoked_and_bounds_8mb(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        secret_marker: Final = "MOCKCLASS_SECRET_8MB_987654"
+        huge_payload: Final = f"password={secret_marker} " + ("test " * 1_700_000)
+
+        class _CustomClassError(Exception):
+            def __getattribute__(self, name: str) -> object:
+                if name == "__class__":
+                    raise AssertionError("__class__ must not be accessed dynamically")
+                return super().__getattribute__(name)
+
+        mock_raw: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw.headers = {"x-request-id": "req_custom_cls", "x-internal-token": "drop-me"}
+        mock_raw.parse.side_effect = _CustomClassError(huge_payload)
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw
+        mock_aclient: Final = MagicMock()
+        mock_aclient.post = AsyncMock(return_value=mock_raw)
+
+        tracemalloc.start()
+        try:
+            try:
+                openai_chat.make_sync_openai_chat_completion_request(
+                    openai_client=mock_client,
+                    data={"messages": [{"role": "user", "content": "hi"}]},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+                pytest.fail("expected OpenAIError")
+            except OpenAIError as sync_exc:
+                sync_tb: Final = traceback.format_exc()
+                assert sync_exc.status_code == 500
+                assert sync_exc.headers is not None
+                assert dict(sync_exc.headers) == {"x-request-id": "req_custom_cls"}
+                assert secret_marker not in str(sync_exc)
+                assert secret_marker not in sync_tb
+                assert len(str(sync_exc)) < 512
+                assert len(sync_tb) < 8192
+
+            try:
+                await openai_chat.make_openai_chat_completion_request(
+                    openai_aclient=mock_aclient,
+                    data={"messages": [{"role": "user", "content": "hi"}], "stream": False},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+                pytest.fail("expected OpenAIError")
+            except OpenAIError as async_exc:
+                async_tb: Final = traceback.format_exc()
+                assert async_exc.status_code == 500
+                assert async_exc.headers is not None
+                assert dict(async_exc.headers) == {"x-request-id": "req_custom_cls"}
+                assert secret_marker not in str(async_exc)
+                assert secret_marker not in async_tb
+                assert len(str(async_exc)) < 512
+                assert len(async_tb) < 8192
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert peak < 1024 * 1024
 
     @pytest.mark.asyncio
     async def test_malicious_legacy_response_metaclass_never_invoked_sync_and_async(self) -> None:
@@ -927,7 +1055,8 @@ class TestEmptyResponseHandling:
                 logging_obj=MagicMock(),
             )
         assert len(str(sync_exc.value)) < 512
-        assert sync_exc.value.headers == {"x-request-id": "req_meta"}
+        assert sync_exc.value.headers is not None
+        assert dict(sync_exc.value.headers) == {"x-request-id": "req_meta"}
 
         with pytest.raises(OpenAIError) as async_exc:
             await openai_chat.make_openai_chat_completion_request(
@@ -937,7 +1066,8 @@ class TestEmptyResponseHandling:
                 logging_obj=MagicMock(),
             )
         assert len(str(async_exc.value)) < 512
-        assert async_exc.value.headers == {"x-request-id": "req_meta"}
+        assert async_exc.value.headers is not None
+        assert dict(async_exc.value.headers) == {"x-request-id": "req_meta"}
 
     def test_format_safe_exception_summary_rejects_str_subclass_name_and_oversized_name(self) -> None:
         from litellm.litellm_core_utils.secret_redaction import format_safe_exception_summary
