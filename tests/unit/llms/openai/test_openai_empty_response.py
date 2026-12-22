@@ -181,12 +181,101 @@ class TestEmptyResponseHandling:
         assert len(error_message) < 4096
 
     def test_sync_oversized_non_string_invalid_response_is_truncated(self) -> None:
+        import tracemalloc
+
         openai_chat: Final = OpenAIChatCompletion()
-        oversized_payload: Final = {"raw": "x" * 10000}
+        oversized_payload: Final = {"raw": "x" * (8 * 1024 * 1024)}
 
         mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
         mock_raw_response.headers = {}
         mock_raw_response.parse.return_value = oversized_payload
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+
+        tracemalloc.start()
+        try:
+            with pytest.raises(OpenAIError) as exc_info:
+                openai_chat.make_sync_openai_chat_completion_request(
+                    openai_client=mock_client,
+                    data={"messages": [{"role": "user", "content": "test"}]},
+                    timeout=30,
+                    logging_obj=MagicMock(),
+                )
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        error_message: Final = str(exc_info.value)
+        assert exc_info.value.status_code == 500
+        assert "Empty or invalid response from LLM endpoint" in error_message
+        assert "[truncated dict]" in error_message
+        assert len(error_message) < 4096
+        assert peak_bytes < 512 * 1024
+
+    def test_sync_oversized_response_redacts_sk_and_pem_straddling_cut(self) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        sk_secret: Final = "sk-boundarysecret1234567890abcdef"
+        straddling_sk_payload: Final = ("a " * 1020) + sk_secret + (" b" * 2000)
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = straddling_sk_payload
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+
+        with pytest.raises(OpenAIError) as exc_info:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        sk_message: Final = str(exc_info.value)
+        assert "sk-bound" not in sk_message
+        assert "REDACTED" in sk_message
+
+        pem_body: Final = ("MIIEowIBAAKCAQEAsecretpemchunk\n" * 800)
+        straddling_pem_payload: Final = (
+            ("x " * 950)
+            + "-----BEGIN RSA PRIVATE KEY-----\n"
+            + pem_body
+            + "-----END RSA PRIVATE KEY-----"
+        )
+        mock_raw_response.parse.return_value = straddling_pem_payload
+
+        with pytest.raises(OpenAIError) as pem_exc_info:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+
+        pem_message: Final = str(pem_exc_info.value)
+        assert "BEGIN RSA PRIVATE KEY" not in pem_message
+        assert "secretpemchunk" not in pem_message
+        assert "REDACTED" in pem_message
+
+    @pytest.mark.parametrize(
+        "payload,expected_marker",
+        (
+            (["item " * 2000] * 500, "[truncated list]"),
+            (b"data: " + b"x" * (2 * 1024 * 1024), "[truncated bytes, total"),
+        ),
+        ids=("oversized_list", "oversized_bytes"),
+    )
+    def test_sync_oversized_list_and_bytes_responses_are_bounded(
+        self,
+        payload: object,
+        expected_marker: str,
+    ) -> None:
+        openai_chat: Final = OpenAIChatCompletion()
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.return_value = payload
 
         mock_client: Final = MagicMock()
         mock_client.post.return_value = mock_raw_response
@@ -201,6 +290,5 @@ class TestEmptyResponseHandling:
 
         error_message: Final = str(exc_info.value)
         assert exc_info.value.status_code == 500
-        assert "Empty or invalid response from LLM endpoint" in error_message
-        assert f"[truncated, total {len(repr(oversized_payload))} chars]" in error_message
+        assert expected_marker in error_message
         assert len(error_message) < 4096

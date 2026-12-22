@@ -32,6 +32,9 @@ from litellm.litellm_core_utils.safe_json_dumps import UNSERIALIZABLE_OBJECT, sa
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.secret_redaction import (
     REDACTED,
+    REDACTION_WINDOW_MARGIN,
+    has_safe_delimiter,
+    has_unclosed_block_marker,
     is_sensitive_key,
     python_redact_string,
     python_redact_structured_value,
@@ -491,7 +494,7 @@ def _sort_processed_sets(original: object, processed: object) -> object:
     return processed
 
 
-_REDACTION_WINDOW_MARGIN: Final = 8192
+_REDACTION_WINDOW_MARGIN: Final = REDACTION_WINDOW_MARGIN
 
 
 def _redact_and_truncate_for_stdout_log(text: str, text_limit: int) -> str:
@@ -501,12 +504,28 @@ def _redact_and_truncate_for_stdout_log(text: str, text_limit: int) -> str:
 
     kept_chars: Final = text_limit - len(_stdout_truncation_marker(len(text)))
     if kept_chars <= 0:
-        return python_redact_string(text[: text_limit + _REDACTION_WINDOW_MARGIN])[:text_limit]
+        head_window: Final = text[: text_limit + _REDACTION_WINDOW_MARGIN]
+        redacted_head: Final = python_redact_string(head_window)
+        if has_unclosed_block_marker(redacted_head) or not has_safe_delimiter(head_window[text_limit:]):
+            return REDACTED[:text_limit]
+        return redacted_head[:text_limit]
 
     head_chars: Final = kept_chars // 2
     tail_chars: Final = kept_chars - head_chars
-    kept_head: Final = python_redact_string(text[: head_chars + _REDACTION_WINDOW_MARGIN])[:head_chars]
-    kept_tail: Final = python_redact_string(text[-(tail_chars + _REDACTION_WINDOW_MARGIN) :])[-tail_chars:]
+    head_slice: Final = text[: head_chars + _REDACTION_WINDOW_MARGIN]
+    tail_slice: Final = text[-(tail_chars + _REDACTION_WINDOW_MARGIN) :]
+    redacted_head_slice: Final = python_redact_string(head_slice)
+    redacted_tail_slice: Final = python_redact_string(tail_slice)
+
+    head_unclosed: Final = has_unclosed_block_marker(redacted_head_slice)
+    head_unsafe: Final = head_unclosed or not has_safe_delimiter(head_slice[head_chars:])
+    tail_unsafe: Final = (
+        head_unclosed
+        or has_unclosed_block_marker(redacted_tail_slice)
+        or not has_safe_delimiter(tail_slice[:_REDACTION_WINDOW_MARGIN])
+    )
+    kept_head: Final = REDACTED[:head_chars] if head_unsafe else redacted_head_slice[:head_chars]
+    kept_tail: Final = REDACTED[:tail_chars] if tail_unsafe else redacted_tail_slice[-tail_chars:]
     skipped_chars: Final = len(text) - len(kept_head) - len(kept_tail)
     return f"{kept_head}{_stdout_truncation_marker(skipped_chars)}{kept_tail}"
 

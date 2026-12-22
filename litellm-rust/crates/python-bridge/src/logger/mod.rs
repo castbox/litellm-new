@@ -2,10 +2,13 @@ mod machine;
 
 pub(crate) use machine::LoggedMachine;
 
+use std::borrow::Cow;
+
 use litellm_host_python::Pythonized;
-use litellm_tracing::{DiagnosticInput, Level, Logger, Metadata, Policy, Processor, Record, Sink};
+use litellm_tracing::{Level, Logger, Metadata, Policy, Processor, Record, Sink};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 
 const MODULE: &str = "litellm.rust_bridge.logger";
 type NativeDiagnosticOutput = (String, Option<String>, Option<String>, Vec<String>, bool);
@@ -43,25 +46,29 @@ impl NativeDiagnosticProcessor {
     #[pyo3(signature = (message, exception, stack, leaves, policy))]
     fn process_diagnostic(
         &self,
-        message: String,
-        exception: Option<String>,
-        stack: Option<String>,
-        leaves: Vec<(Option<String>, String)>,
+        message: &str,
+        exception: Option<&str>,
+        stack: Option<&str>,
+        leaves: Vec<(Option<Bound<'_, PyString>>, Bound<'_, PyString>)>,
         policy: (bool, i64, i64),
     ) -> PyResult<NativeDiagnosticOutput> {
-        let input = DiagnosticInput {
-            message,
-            exception,
-            stack,
-            leaves,
-        };
+        let borrowed_leaves = leaves
+            .iter()
+            .map(|(key, text)| -> PyResult<(Option<Cow<'_, str>>, Cow<'_, str>)> {
+                Ok((key.as_ref().map(|k| k.to_cow()).transpose()?, text.to_cow()?))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let leaf_slices = borrowed_leaves
+            .iter()
+            .map(|(key, text)| (key.as_deref(), text.as_ref()))
+            .collect::<Vec<_>>();
         let policy = Policy {
             redact: policy.0,
             base64_limit: policy.1,
             text_limit: policy.2,
         };
         self.inner
-            .process_diagnostic(&input, policy)
+            .process_diagnostic_borrowed(message, exception, stack, &leaf_slices, policy)
             .map(|output| {
                 (
                     output.message,

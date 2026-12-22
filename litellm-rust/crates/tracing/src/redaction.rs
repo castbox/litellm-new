@@ -71,10 +71,10 @@ impl SecretRedactor {
         ))
         .expect("internal detail patterns compile");
         let sensitive_key_pattern = Regex::new(concat!(
-            r"(?i)^(?:",
+            r"(?i)(?:",
             r"api[_-]?key|",
-            r"x-api-key|",
-            r"\w*(?:password|passwd|client_secret|secret_key|_secret)|",
+            r"x-api-key|api-key|",
+            r"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)|",
             r"litellm\.[A-Za-z0-9_]*_key|",
             r"private_key|",
             r"master_key|xai_key|database_url|db_url|connection_string|",
@@ -84,7 +84,7 @@ impl SecretRedactor {
             r"slack_webhook_url|webhook_url|",
             r"database_connection_string|",
             r"huggingface_token|jwt_secret|",
-            r"authorization",
+            r"\bauthorization",
             r")$",
         ))
         .expect("sensitive key pattern compiles");

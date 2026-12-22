@@ -59,28 +59,45 @@ impl Processor {
         input: &DiagnosticInput,
         policy: Policy,
     ) -> Result<DiagnosticOutput> {
-        let message = self.process_text(&input.message, policy)?;
-        let exception = input
-            .exception
-            .as_deref()
-            .map(|text| self.process_text(text, policy))
-            .transpose()?;
-        let stack = input
-            .stack
-            .as_deref()
-            .map(|text| self.process_text(text, policy))
-            .transpose()?;
-        let leaves = input
+        let leaf_slices = input
             .leaves
             .iter()
-            .map(|(key, text)| self.process_leaf(key.as_deref(), text, policy))
+            .map(|(key, text)| (key.as_deref(), text.as_str()))
+            .collect::<Vec<_>>();
+        self.process_diagnostic_borrowed(
+            &input.message,
+            input.exception.as_deref(),
+            input.stack.as_deref(),
+            &leaf_slices,
+            policy,
+        )
+    }
+
+    pub fn process_diagnostic_borrowed(
+        &self,
+        message_in: &str,
+        exception_in: Option<&str>,
+        stack_in: Option<&str>,
+        leaves_in: &[(Option<&str>, &str)],
+        policy: Policy,
+    ) -> Result<DiagnosticOutput> {
+        let message = self.process_text(message_in, policy)?;
+        let exception = exception_in
+            .map(|text| self.process_text(text, policy))
+            .transpose()?;
+        let stack = stack_in
+            .map(|text| self.process_text(text, policy))
+            .transpose()?;
+        let leaves = leaves_in
+            .iter()
+            .map(|(key, text)| self.process_leaf(*key, text, policy))
             .collect::<Result<Vec<_>>>()?;
-        let changed = message != input.message
-            || exception != input.exception
-            || stack != input.stack
+        let changed = message != message_in
+            || exception.as_deref() != exception_in
+            || stack.as_deref() != stack_in
             || leaves
                 .iter()
-                .zip(&input.leaves)
+                .zip(leaves_in)
                 .any(|(processed, (_, original))| processed != original);
         Ok(DiagnosticOutput {
             message,
@@ -169,6 +186,10 @@ impl Processor {
             let head_window =
                 &text[..char_offset(text, text_limit.saturating_add(REDACTION_WINDOW_MARGIN))];
             let redacted_head = self.redact_text(head_window)?;
+            let head_margin = &head_window[char_offset(head_window, text_limit)..];
+            if has_unclosed_block_marker(&redacted_head) || !has_safe_delimiter(head_margin) {
+                return Ok(REDACTED[..REDACTED.len().min(text_limit)].to_owned());
+            }
             return Ok(redacted_head[..char_offset(&redacted_head, text_limit)].to_owned());
         }
 
@@ -179,8 +200,24 @@ impl Processor {
             &text[char_offset_from_end(text, tail.saturating_add(REDACTION_WINDOW_MARGIN))..];
         let redacted_head = self.redact_text(head_window)?;
         let redacted_tail = self.redact_text(tail_window)?;
-        let kept_head = &redacted_head[..char_offset(&redacted_head, head)];
-        let kept_tail = &redacted_tail[char_offset_from_end(&redacted_tail, tail)..];
+
+        let head_margin = &head_window[char_offset(head_window, head)..];
+        let tail_margin = &tail_window[..char_offset(tail_window, REDACTION_WINDOW_MARGIN)];
+        let head_unclosed = has_unclosed_block_marker(&redacted_head);
+        let head_unsafe = head_unclosed || !has_safe_delimiter(head_margin);
+        let tail_unsafe =
+            head_unclosed || has_unclosed_block_marker(&redacted_tail) || !has_safe_delimiter(tail_margin);
+
+        let kept_head = if head_unsafe {
+            &REDACTED[..REDACTED.len().min(head)]
+        } else {
+            &redacted_head[..char_offset(&redacted_head, head)]
+        };
+        let kept_tail = if tail_unsafe {
+            &REDACTED[..REDACTED.len().min(tail)]
+        } else {
+            &redacted_tail[char_offset_from_end(&redacted_tail, tail)..]
+        };
         let skipped = length.saturating_sub(char_count(kept_head) + char_count(kept_tail));
         Ok(format!("{kept_head}{}{kept_tail}", marker(skipped)))
     }
@@ -227,6 +264,21 @@ impl Processor {
         let decoded = percent_decode_str(value).decode_utf8_lossy();
         Ok(self.redact_text(&decoded)? != decoded)
     }
+}
+
+fn has_unclosed_block_marker(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered.contains("private key-----")
+        || (lowered.contains("\"service_account\"") && lowered.contains("\"type\""))
+}
+
+fn has_safe_delimiter(text: &str) -> bool {
+    text.bytes().any(|byte| {
+        matches!(
+            byte,
+            b' ' | b'\t' | b'\r' | b'\n' | b'\'' | b'"' | b',' | b'}' | b')' | b']' | b'>' | b'&'
+        )
+    })
 }
 
 fn char_count(text: &str) -> usize {
@@ -483,5 +535,42 @@ mod tests {
         assert!(!output.leaves[0].contains(head_secret));
         assert!(!output.leaves[0].contains(tail_secret));
         assert_eq!(output.leaves[1], REDACTED);
+    }
+
+    #[test]
+    fn oversized_pem_bearer_and_prefixed_sensitive_keys_never_leak() {
+        let processor = Processor::new(16);
+        let pem = format!(
+            "key=-----BEGIN RSA PRIVATE KEY-----\n{}-----END RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEAsecretpembody0123456789abcdef\n".repeat(600)
+        );
+        let bearer = format!(
+            "Authorization: Bearer {}",
+            "secretbearertoken0123456789".repeat(1000)
+        );
+        let prefixed_value = "sensitive-provider-secret ".repeat(300);
+        let input = DiagnosticInput {
+            message: pem,
+            exception: Some(bearer),
+            stack: None,
+            leaves: vec![(Some("provider_api_key".to_owned()), prefixed_value)],
+        };
+        let output = processor
+            .process_diagnostic(
+                &input,
+                Policy {
+                    redact: true,
+                    base64_limit: 0,
+                    text_limit: 1000,
+                },
+            )
+            .unwrap();
+        assert!(!output.message.contains("secretpembody"));
+        assert!(!output.message.contains("PRIVATE KEY"));
+        assert!(output.message.contains(REDACTED));
+        let exc = output.exception.unwrap();
+        assert!(!exc.contains("secretbearertoken"));
+        assert!(exc.contains(REDACTED));
+        assert_eq!(output.leaves, vec![REDACTED]);
     }
 }

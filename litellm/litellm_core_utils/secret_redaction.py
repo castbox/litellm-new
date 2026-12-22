@@ -91,28 +91,53 @@ def _build_secret_patterns() -> "re.Pattern[str]":
 
 _SECRET_RE: Final = _build_secret_patterns()
 
-_SENSITIVE_KEY_RE: Final = re.compile(
-    r"^(?:"
-    r"api[_-]?key|"
-    r"x-api-key|"
-    r"\w*(?:password|passwd|client_secret|secret_key|_secret)|"
-    r"litellm\.[A-Za-z0-9_]*_key|"
-    r"private_key|"
+_KEY_NAME_ALTERNATIVES: Final[tuple[str, ...]] = (
+    r"api[_-]?key",
+    r"x-api-key|api-key",
+    r"(?:^|(?<=\W))\w*(?:password|passwd|client_secret|secret_key|_secret)",
+    r"litellm\.[A-Za-z0-9_]*_key",
+    r"private_key",
     r"master_key|xai_key|database_url|db_url|connection_string|"
     r"aws_secret_access_key|aws_session_token|aws_access_key_id|s3_secret_access_key|s3_access_key_id|"
     r"signing_key|encryption_key|"
     r"auth_token|access_token|refresh_token|authorization_token|"
     r"slack_webhook_url|webhook_url|"
     r"database_connection_string|"
-    r"huggingface_token|jwt_secret|"
-    r"authorization"
-    r")$",
+    r"huggingface_token|jwt_secret",
+    r"\bauthorization",
+)
+
+_SENSITIVE_KEY_RE: Final = re.compile(
+    r"(?:" + "|".join(_KEY_NAME_ALTERNATIVES) + r")$",
     re.IGNORECASE,
 )
 
+_SAFE_TOKEN_DELIMITERS: Final = frozenset(" \t\r\n'\",})]>&")
+REDACTION_WINDOW_MARGIN: Final = 8192
+
 
 def is_sensitive_key(key: str | None) -> bool:
-    return key is not None and bool(_SENSITIVE_KEY_RE.match(key.strip()))
+    return key is not None and bool(_SENSITIVE_KEY_RE.search(key.strip()))
+
+
+def has_unclosed_block_marker(text: str) -> bool:
+    lowered: Final = text.lower()
+    return "private key-----" in lowered or ('"service_account"' in lowered and '"type"' in lowered)
+
+
+def has_safe_delimiter(text: str) -> bool:
+    return any(ch in _SAFE_TOKEN_DELIMITERS for ch in text)
+
+
+def redact_prefix_preview(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars + REDACTION_WINDOW_MARGIN:
+        redacted_full: Final = redact_string(text)
+        return redacted_full[:max_chars] if len(redacted_full) > max_chars else redacted_full
+    window: Final = text[: max_chars + REDACTION_WINDOW_MARGIN]
+    redacted_window: Final = redact_string(window)
+    if has_unclosed_block_marker(redacted_window) or not has_safe_delimiter(window[max_chars:]):
+        return REDACTED[:max_chars]
+    return redacted_window[:max_chars]
 
 
 def python_redact_string(value: str) -> str:

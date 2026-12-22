@@ -1960,3 +1960,110 @@ def test_unfiltered_json_formatter_bounds_8mb_sse_record(
     assert head_secret not in rendered
     assert tail_secret not in rendered
     assert "REDACTED" in parsed["detail"]
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_oversized_pem_and_bearer_spanning_window_never_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "1000")
+    monkeypatch.setenv("MAX_BASE64_LENGTH_STDOUT_LOG", "0")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    pem_line: Final = "MIIEowIBAAKCAQEAsecretpembody0123456789abcdef\n"
+    oversized_pem: Final = (
+        "key=-----BEGIN RSA PRIVATE KEY-----\n" + pem_line * 600 + "-----END RSA PRIVATE KEY-----"
+    )
+    pem_record: Final = _make_record(logging.ERROR, "%s", (oversized_pem,))
+    assert SecretRedactionFilter().filter(pem_record) is True
+    pem_message: Final = pem_record.getMessage()
+    assert len(pem_message) <= 1000
+    assert "secretpembody" not in pem_message
+    assert "PRIVATE KEY" not in pem_message
+    assert "REDACTED" in pem_message
+
+    oversized_bearer: Final = "Authorization: Bearer " + ("secretbearertoken0123456789" * 1000)
+    bearer_record: Final = _make_record(logging.ERROR, "%s", (oversized_bearer,))
+    assert SecretRedactionFilter().filter(bearer_record) is True
+    bearer_message: Final = bearer_record.getMessage()
+    assert len(bearer_message) <= 1000
+    assert "secretbearertoken" not in bearer_message
+    assert "REDACTED" in bearer_message
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_prefixed_sensitive_extra_key_redacts_oversized_value(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "4096")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    oversized_secret: Final = "sensitive-provider-secret-value " * 300
+    record: Final = _make_record(logging.ERROR, "request failed")
+    record.provider_api_key = oversized_secret
+    record.custom_access_token = oversized_secret
+    record.requires_authorization = "safe-value " * 600
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert record.provider_api_key == "REDACTED"
+    assert record.custom_access_token == "REDACTED"
+    assert isinstance(record.requires_authorization, str)
+    assert "safe-value" in record.requires_authorization
+
+
+def test_is_sensitive_key_matches_structured_redaction_rules() -> None:
+    cases: Final = (
+        ("api_key", True),
+        ("provider_api_key", True),
+        ("x-api-key", True),
+        ("db_password", True),
+        ("rsa_private_key", True),
+        ("custom_master_key", True),
+        ("user_access_token", True),
+        ("authorization", True),
+        ("requires_authorization", False),
+        ("x_authorization", False),
+        ("detail", False),
+    )
+    for key, expected in cases:
+        assert secret_redaction.is_sensitive_key(key) is expected
+        assert (secret_redaction.python_redact_structured_value(key, "a" * 20) == secret_redaction.REDACTED) is expected
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_nested_structured_extra_and_multibyte_unicode_oversized_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "1000")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    secret: Final = "sk-unicodesecret1234567890abcdefghij"
+    unicode_body: Final = f"你好世界é🚀 {secret} " + ("中文测试é " * 3000) + f" Bearer tokentail1234567890abcdef"
+    record: Final = _make_record(logging.ERROR, "%s", (unicode_body,))
+    record.nested = {
+        "provider_api_key": "nested-secret " * 500,
+        "items": [unicode_body],
+    }
+
+    assert DiagnosticProcessingFilter().filter(record) is True
+    message: Final = record.getMessage()
+    assert len(message) <= 1000
+    assert secret not in message
+    assert "tokentail1234567890abcdef" not in message
+    assert isinstance(record.nested, dict)
+    assert record.nested["provider_api_key"] == "REDACTED"
+    assert isinstance(record.nested["items"], list)
+    assert len(record.nested["items"][0]) <= 1000
+    assert secret not in record.nested["items"][0]
