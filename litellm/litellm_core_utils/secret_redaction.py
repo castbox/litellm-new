@@ -6,6 +6,7 @@ that any part of the codebase (logging, exception mapping, etc.) can scrub
 secrets from strings without depending on the logging-configuration module.
 """
 
+import builtins
 import re
 from typing import Final
 
@@ -142,12 +143,18 @@ def format_safe_error_preview(value: object, *, max_chars: int = 2048) -> str:
     return preview if len(preview) <= max_chars else preview[:max_chars]
 
 
+def _safe_exception_type_label(exc_type: type[BaseException]) -> str:
+    if type(exc_type) is not type:
+        return "Exception"
+    name: Final = type.__getattribute__(exc_type, "__name__")
+    return name if isinstance(name, str) and getattr(builtins, name, None) is exc_type else "Exception"
+
+
 def format_safe_exception_summary(exc: BaseException, *, max_chars: int = 2048) -> str:
     if max_chars <= 0:
         return ""
-    exc_type: Final = type(exc)
-    type_label: Final = exc_type.__name__ if type(exc_type) is type and exc_type.__module__ == "builtins" else "Exception"
-    args: Final = exc.args
+    type_label: Final = _safe_exception_type_label(type(exc))
+    args: Final = BaseException.args.__get__(exc, BaseException)
     if type(args) is tuple and len(args) == 1:
         prefix: Final = f"{type_label}("
         inner_budget: Final = max_chars - len(prefix) - 1

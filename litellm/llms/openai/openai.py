@@ -401,6 +401,35 @@ def _request_without_sdk_transform(
     return body, options
 
 
+def _parse_chat_completion_response(
+    raw_response: LegacyAPIResponse[ChatCompletion], *, is_stream: bool
+) -> tuple[dict, BaseModel]:
+    headers: Final = dict(raw_response.headers) if hasattr(raw_response, "headers") else {}
+    try:
+        response: Final = raw_response.parse()
+    except OpenAIError:
+        raise
+    except Exception as e:
+        raise OpenAIError(
+            status_code=500,
+            message=(
+                f"error - {format_safe_exception_summary(e)}, "
+                f"Received response - {format_safe_error_preview(raw_response)}, "
+                f"Type of response - {type(raw_response)}"
+            ),
+        ) from None
+    if not is_stream and not hasattr(response, "model_dump"):
+        raise OpenAIError(
+            status_code=500,
+            message=(
+                "Empty or invalid response from LLM endpoint. "
+                f"Received: {format_safe_error_preview(response)}. "
+                "Check the reverse proxy or model server configuration."
+            ),
+        )
+    return headers, response
+
+
 class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     def __init__(self) -> None:
         super().__init__()
@@ -561,23 +590,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     stream_cls=AsyncStream[ChatCompletionChunk],
                 )
             )
-            end_time = time.time()
-
-            if hasattr(raw_response, "headers"):
-                headers = dict(raw_response.headers)
-            else:
-                headers = {}
-            response: Final = raw_response.parse()
-            if not data.get("stream") and not hasattr(response, "model_dump"):
-                raise OpenAIError(
-                    status_code=500,
-                    message=(
-                        "Empty or invalid response from LLM endpoint. "
-                        f"Received: {format_safe_error_preview(response)}. "
-                        "Check the reverse proxy or model server configuration."
-                    ),
-                )
-            return headers, response
+            return _parse_chat_completion_response(raw_response, is_stream=bool(data.get("stream")))
+        except OpenAIError:
+            raise
         except openai.APITimeoutError as e:
             end_time = time.time()
             time_delta: Final = round(end_time - start_time, 2)
@@ -603,7 +618,6 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         - call chat.completions.create.with_raw_response when litellm.return_response_headers is True
         - call chat.completions.create by default
         """
-        raw_response = None
         try:
             body, options = _request_without_sdk_transform(data, timeout)
             raw_response = _raw_chat_response(
@@ -616,22 +630,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     stream_cls=Stream[ChatCompletionChunk],
                 )
             )
-
-            if hasattr(raw_response, "headers"):
-                headers = dict(raw_response.headers)
-            else:
-                headers = {}
-            response: Final = raw_response.parse()
-            if not data.get("stream") and not hasattr(response, "model_dump"):
-                raise OpenAIError(
-                    status_code=500,
-                    message=(
-                        "Empty or invalid response from LLM endpoint. "
-                        f"Received: {format_safe_error_preview(response)}. "
-                        "Check the reverse proxy or model server configuration."
-                    ),
-                )
-            return headers, response
+            return _parse_chat_completion_response(raw_response, is_stream=bool(data.get("stream")))
         except OpenAIError:
             raise
         except openai.BadRequestError as e:
@@ -639,14 +638,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 raise
             return build_output_token_limit_response(e=e, data=data, is_async=False)
         except Exception as e:
-            if raw_response is not None:
-                raise Exception(
-                    f"error - {format_safe_exception_summary(e)}, "
-                    f"Received response - {format_safe_error_preview(raw_response)}, "
-                    f"Type of response - {type(raw_response)}"
-                )
-            else:
-                raise e
+            raise e
 
     async def _call_agentic_completion_hooks_openai(
         self,
@@ -988,7 +980,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
+            raw_text: Final = getattr(e, "text", None)
+            error_text: Final = raw_text if raw_text is not None else str(e)
             error_response: Final[object] = getattr(e, "response", None)
             error_body: Final = getattr(e, "body", None)
             if error_headers is None and error_response:
@@ -1111,6 +1104,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 else:
                     raise e
                 # e.message
+            except OpenAIError:
+                raise
             except Exception as e:
                 exception_response: object = getattr(e, "response", None)
                 status_code = getattr(e, "status_code", 500)
@@ -1118,7 +1113,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 error_headers = getattr(e, "headers", None)
                 if error_headers is None and exception_response:
                     error_headers = getattr(exception_response, "headers", None)
-                message = getattr(e, "message", str(e))
+                raw_message: Final = getattr(e, "message", None)
+                message = raw_message if isinstance(raw_message, str) else str(e)
 
                 raise OpenAIError(
                     status_code=status_code,
@@ -1418,7 +1414,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
+            raw_text: Final = getattr(e, "text", None)
+            error_text: Final = raw_text if raw_text is not None else str(e)
             error_response: Final[object] = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)
@@ -1508,7 +1505,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
+            raw_text: Final = getattr(e, "text", None)
+            error_text: Final = raw_text if raw_text is not None else str(e)
             error_response: Final[object] = getattr(e, "response", None)
             if error_headers is None and error_response:
                 error_headers = getattr(error_response, "headers", None)

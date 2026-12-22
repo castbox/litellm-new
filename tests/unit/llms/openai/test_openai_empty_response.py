@@ -478,3 +478,248 @@ class TestEmptyResponseHandling:
                 rendered = format_safe_error_preview(sample, max_chars=max_chars)
                 assert len(rendered) <= expected_cap
         assert len(format_safe_error_preview(long_name_cls())) <= 2048
+
+    @pytest.mark.asyncio
+    async def test_async_parse_exception_and_acompletion_bound_oversized_secret_errors(self) -> None:
+        import tracemalloc
+
+        from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+        from litellm.types.utils import ModelResponse
+
+        openai_chat: Final = OpenAIChatCompletion()
+        secret_marker: Final = "MOCKCHAIN_SECRET_TOKEN_987654321"
+        payloads: Final = (
+            ValueError(f"password={secret_marker} " + ("test " * 1_700_000)),
+            ValueError(
+                f"Authorization: Bearer {secret_marker} "
+                + ('data: {"id":"c1","choices":[{"delta":{"content":"hi"}}]}\n\n' * 130_000)
+            ),
+            ValueError("sk-synthetic32mbkey1234567890 " + ("z" * (32 * 1024 * 1024))),
+            ValueError("multi-arg-one", f"password={secret_marker}"),
+            ValueError({"blob": b"B" * (8 * 1024 * 1024)}),
+        )
+
+        for err in payloads:
+            mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+            mock_raw_response.headers = {}
+            mock_raw_response.parse.side_effect = err
+
+            mock_aclient: Final = MagicMock()
+            mock_aclient.post = AsyncMock(return_value=mock_raw_response)
+
+            tracemalloc.start()
+            try:
+                with pytest.raises(OpenAIError) as exc_info:
+                    await openai_chat.make_openai_chat_completion_request(
+                        openai_aclient=mock_aclient,
+                        data={"messages": [{"role": "user", "content": "test"}], "stream": False},
+                        timeout=30,
+                        logging_obj=MagicMock(),
+                    )
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            msg = str(exc_info.value)
+            assert len(msg) < 2500
+            assert secret_marker not in msg
+            assert "sk-synthetic32mbkey" not in msg
+            assert peak < 512 * 1024
+
+        mock_raw_acompletion: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_acompletion.headers = {}
+        mock_raw_acompletion.parse.side_effect = ValueError(f"password={secret_marker} " + ("test " * 1_700_000))
+        mock_aclient_full: Final = MagicMock()
+        mock_aclient_full.post = AsyncMock(return_value=mock_raw_acompletion)
+        mock_logging_obj: Final = MagicMock()
+
+        tracemalloc.start()
+        try:
+            with pytest.raises(OpenAIError) as acompletion_exc:
+                await openai_chat.acompletion(
+                    messages=[{"role": "user", "content": "test"}],
+                    optional_params={},
+                    litellm_params={},
+                    provider_config=OpenAIGPTConfig(),
+                    model="gpt-4o",
+                    model_response=ModelResponse(),
+                    logging_obj=mock_logging_obj,
+                    timeout=30,
+                    api_key="sk-test-key-1234567890",
+                    client=mock_aclient_full,
+                )
+            _, acompletion_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        acompletion_msg: Final = str(acompletion_exc.value)
+        assert len(acompletion_msg) < 2500
+        assert secret_marker not in acompletion_msg
+        assert acompletion_peak < 1024 * 1024
+
+    @pytest.mark.asyncio
+    async def test_sync_and_async_parse_exception_traceback_and_logging_do_not_expand_original(self) -> None:
+        import logging
+        import traceback
+        import tracemalloc
+
+        from litellm._logging import JsonFormatter, SecretRedactionFilter
+
+        openai_chat: Final = OpenAIChatCompletion()
+        secret_marker: Final = "MOCKCHAIN_TRACEBACK_SECRET_123456"
+        huge_err: Final = ValueError(f"password={secret_marker} " + ("test " * 1_700_000))
+
+        mock_raw_response: Final = MagicMock(spec=LegacyAPIResponse)
+        mock_raw_response.headers = {}
+        mock_raw_response.parse.side_effect = huge_err
+
+        mock_client: Final = MagicMock()
+        mock_client.post.return_value = mock_raw_response
+        mock_aclient: Final = MagicMock()
+        mock_aclient.post = AsyncMock(return_value=mock_raw_response)
+
+        def verify_exc_formatting(exc: BaseException) -> None:
+            exc_info_tuple: Final = (type(exc), exc, exc.__traceback__)
+            tracemalloc.start()
+            try:
+                tb_str = "".join(traceback.format_exception(*exc_info_tuple))
+                fmt_exc = logging.Formatter().formatException(exc_info_tuple)
+                rec = logging.LogRecord("LiteLLM Proxy", logging.ERROR, "x.py", 1, str(exc), (), exc_info_tuple)
+                assert SecretRedactionFilter().filter(rec) is True
+                json_out = JsonFormatter().format(rec)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            assert len(tb_str) < 8192
+            assert len(fmt_exc) < 8192
+            assert secret_marker not in tb_str
+            assert secret_marker not in fmt_exc
+            assert secret_marker not in json_out
+            assert peak < 1024 * 1024
+
+        try:
+            openai_chat.make_sync_openai_chat_completion_request(
+                openai_client=mock_client,
+                data={"messages": [{"role": "user", "content": "test"}]},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+            pytest.fail("expected exception")
+        except Exception as sync_caught:
+            sync_tb = traceback.format_exc()
+            assert len(sync_tb) < 8192
+            assert secret_marker not in sync_tb
+            verify_exc_formatting(sync_caught)
+
+        try:
+            await openai_chat.make_openai_chat_completion_request(
+                openai_aclient=mock_aclient,
+                data={"messages": [{"role": "user", "content": "test"}], "stream": False},
+                timeout=30,
+                logging_obj=MagicMock(),
+            )
+            pytest.fail("expected exception")
+        except Exception as async_caught:
+            async_tb = traceback.format_exc()
+            assert len(async_tb) < 8192
+            assert secret_marker not in async_tb
+            verify_exc_formatting(async_caught)
+
+    def test_format_safe_exception_summary_never_invokes_custom_properties_or_metaclasses(self) -> None:
+        from litellm.litellm_core_utils.secret_redaction import format_safe_exception_summary
+
+        class _BrokenArgsExc(Exception):
+            @property
+            def args(self) -> tuple[object, ...]:
+                raise RuntimeError("args property must not be invoked")
+
+            def __str__(self) -> str:
+                raise AssertionError("__str__ must not be invoked")
+
+            def __repr__(self) -> str:
+                raise AssertionError("__repr__ must not be invoked")
+
+            def __format__(self, spec: str) -> str:
+                raise AssertionError("__format__ must not be invoked")
+
+        class _ExplodingAttrExc(Exception):
+            def __getattribute__(self, name: str) -> object:
+                raise AssertionError(f"__getattribute__({name}) must not be invoked")
+
+        class _ExplodingExcMeta(type):
+            def __eq__(cls, other: object) -> bool:
+                raise AssertionError("metaclass __eq__ must not be invoked")
+
+            def __getattribute__(cls, name: str) -> object:
+                if name in ("__name__", "__module__"):
+                    raise AssertionError(f"metaclass __getattribute__({name}) must not be invoked")
+                return super().__getattribute__(name)
+
+        class _MetaExc(Exception, metaclass=_ExplodingExcMeta):
+            pass
+
+        spoofed_long_cls: Final = type("Z" * 20_000, (Exception,), {"__module__": "builtins"})
+
+        class _UnknownArg:
+            def __repr__(self) -> str:
+                raise AssertionError("arg __repr__ must not be invoked")
+
+        samples: Final = (
+            _BrokenArgsExc("secret_value"),
+            _ExplodingAttrExc("boom"),
+            _MetaExc("boom"),
+            spoofed_long_cls("boom"),
+            ValueError(_UnknownArg()),
+            ValueError("short error"),
+        )
+        for max_chars in (0, 1, 12, 2048):
+            for exc in samples:
+                summary = format_safe_exception_summary(exc, max_chars=max_chars)
+                assert len(summary) <= max_chars
+
+        assert format_safe_exception_summary(ValueError("short error")) == "ValueError('short error')"
+        assert format_safe_exception_summary(spoofed_long_cls("boom")) == "Exception('boom')"
+
+    @pytest.mark.asyncio
+    async def test_acompletion_preserves_sdk_http_error_status_headers_and_body(self) -> None:
+        import httpx
+        import openai
+
+        from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+        from litellm.types.utils import ModelResponse
+
+        openai_chat: Final = OpenAIChatCompletion()
+        req: Final = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        resp: Final = httpx.Response(
+            429,
+            headers={"x-ratelimit-remaining": "0"},
+            json={"error": {"message": "rate limited"}},
+            request=req,
+        )
+        sdk_err: Final = openai.RateLimitError(
+            "rate limited",
+            response=resp,
+            body={"error": {"message": "rate limited"}},
+        )
+        mock_aclient: Final = MagicMock()
+        mock_aclient.post = AsyncMock(side_effect=sdk_err)
+
+        with pytest.raises(OpenAIError) as exc_info:
+            await openai_chat.acompletion(
+                messages=[{"role": "user", "content": "test"}],
+                optional_params={},
+                litellm_params={},
+                provider_config=OpenAIGPTConfig(),
+                model="gpt-4o",
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                timeout=30,
+                api_key="sk-test-key-1234567890",
+                client=mock_aclient,
+            )
+
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.headers is not None
+        assert exc_info.value.headers.get("x-ratelimit-remaining") == "0"
+        assert exc_info.value.body == {"error": {"message": "rate limited"}}
