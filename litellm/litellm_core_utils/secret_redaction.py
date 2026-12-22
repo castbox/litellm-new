@@ -91,6 +91,29 @@ def _build_secret_patterns() -> "re.Pattern[str]":
 
 _SECRET_RE: Final = _build_secret_patterns()
 
+_SENSITIVE_KEY_RE: Final = re.compile(
+    r"^(?:"
+    r"api[_-]?key|"
+    r"x-api-key|"
+    r"\w*(?:password|passwd|client_secret|secret_key|_secret)|"
+    r"litellm\.[A-Za-z0-9_]*_key|"
+    r"private_key|"
+    r"master_key|xai_key|database_url|db_url|connection_string|"
+    r"aws_secret_access_key|aws_session_token|aws_access_key_id|s3_secret_access_key|s3_access_key_id|"
+    r"signing_key|encryption_key|"
+    r"auth_token|access_token|refresh_token|authorization_token|"
+    r"slack_webhook_url|webhook_url|"
+    r"database_connection_string|"
+    r"huggingface_token|jwt_secret|"
+    r"authorization"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_key(key: str | None) -> bool:
+    return key is not None and bool(_SENSITIVE_KEY_RE.match(key.strip()))
+
 
 def python_redact_string(value: str) -> str:
     return _SECRET_RE.sub(REDACTED, value)

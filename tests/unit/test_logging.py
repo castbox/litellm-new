@@ -1792,6 +1792,7 @@ def test_print_verbose_formats_args_only_when_set_verbose_is_on(monkeypatch, cap
     assert capsys.readouterr().out == "key k1 value cached-vector\n"
 
 
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 @pytest.mark.parametrize(
     "filter_cls",
     (SecretRedactionFilter, DiagnosticProcessingFilter),
@@ -1800,9 +1801,12 @@ def test_print_verbose_formats_args_only_when_set_verbose_is_on(monkeypatch, cap
 def test_oversized_log_redacts_secrets_in_head_tail_and_cut_boundaries(
     monkeypatch: pytest.MonkeyPatch,
     filter_cls: type[logging.Filter],
+    native: bool,
 ) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "1000")
-    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
 
     limit: Final = 1000
@@ -1843,6 +1847,15 @@ def test_oversized_log_redacts_secrets_in_head_tail_and_cut_boundaries(
         assert leaked not in message
 
 
+def _build_8mb_sse_payload(head_secret: str, tail_secret: str) -> str:
+    chunk: Final = (
+        'data: {"id":"chatcmpl-123","object":"chat.completion.chunk",'
+        '"model":"gpt-6-luna","choices":[{"index":0,"delta":{"content":"Hello world "}}]}\n\n'
+    )
+    return f"api_key={head_secret} " + chunk * (8 * 1024 * 1024 // len(chunk)) + f" Authorization: {tail_secret}"
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 @pytest.mark.parametrize(
     "filter_cls",
     (SecretRedactionFilter, DiagnosticProcessingFilter),
@@ -1851,18 +1864,17 @@ def test_oversized_log_redacts_secrets_in_head_tail_and_cut_boundaries(
 def test_oversized_8mb_sse_log_redaction_stays_fast(
     monkeypatch: pytest.MonkeyPatch,
     filter_cls: type[logging.Filter],
+    native: bool,
 ) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
     monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "4096")
-    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
 
     head_secret: Final = "sk-sseheadsecret1234567890abcdefghij"
     tail_secret: Final = "Bearer ssetailbearertoken1234567890abcdef"
-    chunk: Final = (
-        'data: {"id":"chatcmpl-123","object":"chat.completion.chunk",'
-        '"model":"gpt-6-luna","choices":[{"index":0,"delta":{"content":"Hello world "}}]}\n\n'
-    )
-    sse_8mb: Final = f"api_key={head_secret} " + chunk * (8 * 1024 * 1024 // len(chunk)) + f" Authorization: {tail_secret}"
+    sse_8mb: Final = _build_8mb_sse_payload(head_secret, tail_secret)
     record: Final = _make_record(logging.ERROR, "%s", (sse_8mb,))
 
     start: Final = time.perf_counter()
@@ -1876,3 +1888,75 @@ def test_oversized_8mb_sse_log_redaction_stays_fast(
     assert head_secret not in message
     assert tail_secret not in message
     assert "REDACTED" in message
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    "filter_cls",
+    (SecretRedactionFilter, DiagnosticProcessingFilter),
+    ids=("secret_filter", "diagnostic_filter"),
+)
+def test_oversized_8mb_sse_extra_and_stack_stay_fast_and_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+    filter_cls: type[logging.Filter],
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "4096")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    head_secret: Final = "sk-extraheadsecret1234567890abcdefghij"
+    tail_secret: Final = "Bearer extratailbearertoken1234567890abcdef"
+    sse_8mb: Final = _build_8mb_sse_payload(head_secret, tail_secret)
+    record: Final = _make_record(logging.ERROR, "request failed")
+    record.detail = sse_8mb
+    record.api_key = sse_8mb
+    record.stack_info = sse_8mb
+
+    start: Final = time.perf_counter()
+    assert filter_cls().filter(record) is True
+    elapsed_ms: Final = (time.perf_counter() - start) * 1000.0
+
+    assert elapsed_ms < 200.0, f"{filter_cls.__name__} took {elapsed_ms:.1f}ms on 8MB extra/stack payload"
+    assert isinstance(record.detail, str)
+    assert len(record.detail) <= 4096
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD in record.detail
+    assert head_secret not in record.detail
+    assert tail_secret not in record.detail
+    assert record.api_key == "REDACTED"
+    assert isinstance(record.stack_info, str)
+    assert len(record.stack_info) <= 4096
+    assert head_secret not in record.stack_info
+    assert tail_secret not in record.stack_info
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_unfiltered_json_formatter_bounds_8mb_sse_record(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    if native:
+        pytest.importorskip("litellm.rust_bridge._native")
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "4096")
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+
+    head_secret: Final = "sk-jsonheadsecret1234567890abcdefghij"
+    tail_secret: Final = "Bearer jsontailbearertoken1234567890abcdef"
+    sse_8mb: Final = _build_8mb_sse_payload(head_secret, tail_secret)
+    record: Final = _make_record(logging.ERROR, "request failed")
+    record.detail = sse_8mb
+
+    start: Final = time.perf_counter()
+    rendered: Final = JsonFormatter().format(record)
+    elapsed_ms: Final = (time.perf_counter() - start) * 1000.0
+
+    parsed: Final = json.loads(rendered)
+    assert elapsed_ms < 200.0, f"JsonFormatter took {elapsed_ms:.1f}ms on 8MB extra payload"
+    assert len(parsed["detail"]) <= 4096
+    assert LITELLM_TRUNCATED_PAYLOAD_FIELD in parsed["detail"]
+    assert head_secret not in rendered
+    assert tail_secret not in rendered
+    assert "REDACTED" in parsed["detail"]

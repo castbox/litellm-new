@@ -52,6 +52,7 @@ fn secret_patterns(minimum_custom_key_length: usize) -> String {
 pub struct SecretRedactor {
     pattern: Regex,
     internal_pattern: Regex,
+    sensitive_key_pattern: Regex,
 }
 
 impl SecretRedactor {
@@ -69,10 +70,37 @@ impl SecretRedactor {
             r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b",
         ))
         .expect("internal detail patterns compile");
+        let sensitive_key_pattern = Regex::new(concat!(
+            r"(?i)^(?:",
+            r"api[_-]?key|",
+            r"x-api-key|",
+            r"\w*(?:password|passwd|client_secret|secret_key|_secret)|",
+            r"litellm\.[A-Za-z0-9_]*_key|",
+            r"private_key|",
+            r"master_key|xai_key|database_url|db_url|connection_string|",
+            r"aws_secret_access_key|aws_session_token|aws_access_key_id|s3_secret_access_key|s3_access_key_id|",
+            r"signing_key|encryption_key|",
+            r"auth_token|access_token|refresh_token|authorization_token|",
+            r"slack_webhook_url|webhook_url|",
+            r"database_connection_string|",
+            r"huggingface_token|jwt_secret|",
+            r"authorization",
+            r")$",
+        ))
+        .expect("sensitive key pattern compiles");
         Self {
             pattern,
             internal_pattern,
+            sensitive_key_pattern,
         }
+    }
+
+    pub fn is_sensitive_key(&self, key: Option<&str>) -> bool {
+        key.is_some_and(|key| {
+            self.sensitive_key_pattern
+                .is_match(key.trim())
+                .unwrap_or(false)
+        })
     }
 
     pub fn redact(&self, value: &str) -> String {

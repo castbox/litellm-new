@@ -1,7 +1,11 @@
+use std::borrow::Cow;
+
 use fancy_regex::Result;
 use percent_encoding::percent_decode_str;
 
 use crate::{REDACTED, SecretRedactor};
+
+const REDACTION_WINDOW_MARGIN: usize = 8192;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
@@ -64,24 +68,12 @@ impl Processor {
         let stack = input
             .stack
             .as_deref()
-            .map(|text| {
-                if policy.redact {
-                    self.redact_text(text)
-                } else {
-                    Ok(text.to_owned())
-                }
-            })
+            .map(|text| self.process_text(text, policy))
             .transpose()?;
         let leaves = input
             .leaves
             .iter()
-            .map(|(key, text)| {
-                if policy.redact {
-                    self.redact_structured_text(key.as_deref(), text)
-                } else {
-                    Ok(text.clone())
-                }
-            })
+            .map(|(key, text)| self.process_leaf(key.as_deref(), text, policy))
             .collect::<Result<Vec<_>>>()?;
         let changed = message != input.message
             || exception != input.exception
@@ -110,20 +102,87 @@ impl Processor {
         let collapsed = if policy.base64_limit > 0 {
             collapse_base64(text, policy.base64_limit as usize)
         } else {
-            text.to_owned()
+            Cow::Borrowed(text)
         };
+        if policy.redact && policy.text_limit > 0 {
+            let text_limit = policy.text_limit as usize;
+            if collapsed.len() > text_limit {
+                let length = char_count(&collapsed);
+                if length > text_limit {
+                    return self.redact_and_truncate(&collapsed, length, text_limit);
+                }
+            }
+        }
         let redacted = if policy.redact {
             self.redact_text(&collapsed)?
         } else {
-            collapsed
+            collapsed.into_owned()
         };
         Ok(
-            if policy.text_limit > 0 && redacted.chars().count() > policy.text_limit as usize {
+            if policy.text_limit > 0
+                && redacted.len() > policy.text_limit as usize
+                && char_count(&redacted) > policy.text_limit as usize
+            {
                 truncate_text(&redacted, policy.text_limit as usize)
             } else {
                 redacted
             },
         )
+    }
+
+    fn process_leaf(&self, key: Option<&str>, text: &str, policy: Policy) -> Result<String> {
+        if !policy.redact {
+            return Ok(text.to_owned());
+        }
+        let collapsed = if policy.base64_limit > 0 {
+            collapse_base64(text, policy.base64_limit as usize)
+        } else {
+            Cow::Borrowed(text)
+        };
+        if policy.text_limit > 0 {
+            let text_limit = policy.text_limit as usize;
+            if collapsed.len() > text_limit {
+                let length = char_count(&collapsed);
+                if length > text_limit {
+                    if self.redactor.is_sensitive_key(key) {
+                        return Ok(REDACTED.to_owned());
+                    }
+                    return self.redact_and_truncate(&collapsed, length, text_limit);
+                }
+            }
+        }
+        self.redact_structured_text(key, &collapsed)
+    }
+
+    fn redact_and_truncate(&self, text: &str, length: usize, text_limit: usize) -> Result<String> {
+        if length <= text_limit.saturating_add(2 * REDACTION_WINDOW_MARGIN) {
+            let redacted = self.redact_text(text)?;
+            return Ok(if char_count(&redacted) > text_limit {
+                truncate_text(&redacted, text_limit)
+            } else {
+                redacted
+            });
+        }
+
+        let kept = text_limit.saturating_sub(marker(length).len());
+        if kept == 0 {
+            let head_window =
+                &text[..char_offset(text, text_limit.saturating_add(REDACTION_WINDOW_MARGIN))];
+            let redacted_head = self.redact_text(head_window)?;
+            return Ok(redacted_head[..char_offset(&redacted_head, text_limit)].to_owned());
+        }
+
+        let head = kept / 2;
+        let tail = kept - head;
+        let head_window = &text[..char_offset(text, head.saturating_add(REDACTION_WINDOW_MARGIN))];
+        let tail_window =
+            &text[char_offset_from_end(text, tail.saturating_add(REDACTION_WINDOW_MARGIN))..];
+        let redacted_head = self.redact_text(head_window)?;
+        let redacted_tail = self.redact_text(tail_window)?;
+        let kept_head = &redacted_head[..char_offset(&redacted_head, head)];
+        let kept_tail = &redacted_tail[char_offset_from_end(&redacted_tail, tail)..];
+        let skipped = length.saturating_sub(char_count(kept_head) + char_count(kept_tail));
+        Ok(format!("{kept_head}{}{kept_tail}", marker(skipped)))
     }
 
     fn scrub_access_arg(&self, value: &str) -> Result<String> {
@@ -170,10 +229,34 @@ impl Processor {
     }
 }
 
+fn char_count(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
 fn char_offset(text: &str, count: usize) -> usize {
+    if text.is_ascii() {
+        return count.min(text.len());
+    }
     text.char_indices()
         .nth(count)
         .map_or(text.len(), |(index, _)| index)
+}
+
+fn char_offset_from_end(text: &str, tail_count: usize) -> usize {
+    if tail_count == 0 {
+        return text.len();
+    }
+    if text.is_ascii() {
+        return text.len().saturating_sub(tail_count);
+    }
+    text.char_indices()
+        .rev()
+        .nth(tail_count - 1)
+        .map_or(0, |(index, _)| index)
 }
 
 fn marker(skipped_chars: usize) -> String {
@@ -225,8 +308,29 @@ fn base64_size(chars: usize) -> String {
     format!("{}B", bytes as usize)
 }
 
-fn collapse_base64(text: &str, limit: usize) -> String {
+fn has_possible_base64_run(bytes: &[u8], min_chars: usize) -> bool {
+    if bytes.len() < min_chars {
+        return false;
+    }
+    let step = (min_chars / 2).max(1);
+    let mut index = 0;
+    while index + step <= bytes.len() {
+        if bytes[index..index + step]
+            .iter()
+            .all(|&byte| base64_byte(byte))
+        {
+            return true;
+        }
+        index += step;
+    }
+    false
+}
+
+fn collapse_base64(text: &str, limit: usize) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    if !has_possible_base64_run(bytes, limit + 1) {
+        return Cow::Borrowed(text);
+    }
     let mut position = 0;
     let mut previous = 0;
     let mut output = String::new();
@@ -253,8 +357,11 @@ fn collapse_base64(text: &str, limit: usize) -> String {
             previous = position;
         }
     }
+    if previous == 0 {
+        return Cow::Borrowed(text);
+    }
     output.push_str(&text[previous..]);
-    output
+    Cow::Owned(output)
 }
 
 #[cfg(test)]
@@ -329,5 +436,52 @@ mod tests {
             processor.scrub_access_arguments(&arguments).unwrap(),
             vec![arguments[0].clone(), "/v1/models?REDACTED".to_owned()]
         );
+    }
+
+    #[test]
+    fn oversized_sse_message_stack_and_leaves_use_windowed_redaction() {
+        let processor = Processor::new(16);
+        let head_secret = "sk-rustheadsecret1234567890abcdefghij";
+        let tail_secret = "Bearer rusttailbearertoken1234567890abcdef";
+        let chunk = r#"data: {"id":"chatcmpl-123","choices":[{"delta":{"content":"Hello world "}}]}
+
+"#;
+        let sse = format!(
+            "api_key={head_secret} {} Authorization: {tail_secret}",
+            chunk.repeat((2 * 1024 * 1024) / chunk.len())
+        );
+        let input = DiagnosticInput {
+            message: sse.clone(),
+            exception: None,
+            stack: Some(sse.clone()),
+            leaves: vec![
+                (Some("detail".to_owned()), sse.clone()),
+                (Some("api_key".to_owned()), sse),
+            ],
+        };
+        let output = processor
+            .process_diagnostic(
+                &input,
+                Policy {
+                    redact: true,
+                    base64_limit: 4096,
+                    text_limit: 4096,
+                },
+            )
+            .unwrap();
+        assert!(output.message.chars().count() <= 4096);
+        assert!(!output.message.contains(head_secret));
+        assert!(!output.message.contains(tail_secret));
+        assert!(output.message.contains(REDACTED));
+
+        let stack = output.stack.unwrap();
+        assert!(stack.chars().count() <= 4096);
+        assert!(!stack.contains(head_secret));
+        assert!(!stack.contains(tail_secret));
+
+        assert!(output.leaves[0].chars().count() <= 4096);
+        assert!(!output.leaves[0].contains(head_secret));
+        assert!(!output.leaves[0].contains(tail_secret));
+        assert_eq!(output.leaves[1], REDACTED);
     }
 }

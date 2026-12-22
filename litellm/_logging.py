@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.safe_json_dumps import UNSERIALIZABLE_OBJECT, sa
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.secret_redaction import (
     REDACTED,
+    is_sensitive_key,
     python_redact_string,
     python_redact_structured_value,
     redact_internal_details,
@@ -510,6 +511,24 @@ def _redact_and_truncate_for_stdout_log(text: str, text_limit: int) -> str:
     return f"{kept_head}{_stdout_truncation_marker(skipped_chars)}{kept_tail}"
 
 
+def _process_structured_leaf(
+    key: str | None,
+    text: str,
+    *,
+    redact: bool,
+    base64_limit: int,
+    text_limit: int,
+) -> str:
+    if not redact:
+        return text
+    collapsed: Final = _collapse_base64_runs(text, base64_limit) if base64_limit > 0 else text
+    if 0 < text_limit < len(collapsed):
+        if is_sensitive_key(key):
+            return REDACTED
+        return _redact_and_truncate_for_stdout_log(collapsed, text_limit)
+    return python_redact_structured_value(key, collapsed)
+
+
 def _python_process_diagnostic(
     message: str,
     exception: str | None,
@@ -528,9 +547,12 @@ def _python_process_diagnostic(
 
     processed_message: Final = process_text(message)
     processed_exception: Final = process_text(exception) if exception is not None else None
-    processed_stack: Final = python_redact_string(stack) if redact and stack is not None else stack
+    processed_stack: Final = process_text(stack) if stack is not None else None
     processed_leaves: Final = tuple(
-        python_redact_structured_value(key, text) if redact else text for key, text in leaves
+        _process_structured_leaf(
+            key, text, redact=redact, base64_limit=base64_limit, text_limit=text_limit
+        )
+        for key, text in leaves
     )
     changed: Final = (
         processed_message != message
@@ -592,19 +614,9 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
         + (((None, raw_template),) if raw_template is not None else ())
         + (((None, raw_color),) if raw_color is not None else ())
     )
-    oversized_for_native: Final = text_limit > 0 and (
-        len(message) > text_limit + 2 * _REDACTION_WINDOW_MARGIN
-        or (exception is not None and len(exception) > text_limit + 2 * _REDACTION_WINDOW_MARGIN)
-    )
-    candidate: Final = (
-        _python_process_diagnostic(message, exception, stack, leaves, redact, base64_limit, text_limit)
-        if oversized_for_native
-        else diagnostics.run(
-            lambda native: native.process_diagnostic(
-                message, exception, stack, leaves, (redact, base64_limit, text_limit)
-            ),
-            lambda: _python_process_diagnostic(message, exception, stack, leaves, redact, base64_limit, text_limit),
-        )
+    candidate: Final = diagnostics.run(
+        lambda native: native.process_diagnostic(message, exception, stack, leaves, (redact, base64_limit, text_limit)),
+        lambda: _python_process_diagnostic(message, exception, stack, leaves, redact, base64_limit, text_limit),
     )
     processed_message, processed_exception, processed_stack, processed_leaves, _ = (
         candidate
@@ -634,18 +646,21 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
     return True
 
 
-def _redact_json_record(value: object) -> object:
+def _redact_json_record(value: object, *, base64_limit: int = 0, text_limit: int = 0) -> object:
     prepared: Final = safe_json_structure(value)
     leaves: Final = tuple(_string_leaves(None, prepared))
+
+    def redact_leaves() -> tuple[str, ...]:
+        return tuple(
+            _process_structured_leaf(key, text, redact=True, base64_limit=base64_limit, text_limit=text_limit)
+            for key, text in leaves
+        )
+
     candidate: Final = diagnostics.run(
-        lambda native: native.process_diagnostic("", None, None, leaves, (True, 0, 0))[3],
-        lambda: tuple(python_redact_structured_value(key, text) for key, text in leaves),
+        lambda native: native.process_diagnostic("", None, None, leaves, (True, base64_limit, text_limit))[3],
+        redact_leaves,
     )
-    replacements: Final = (
-        candidate
-        if len(candidate) == len(leaves)
-        else tuple(python_redact_structured_value(key, text) for key, text in leaves)
-    )
+    replacements: Final = candidate if len(candidate) == len(leaves) else redact_leaves()
     return _sort_processed_sets(value, _replace_string_leaves(prepared, iter(replacements)))
 
 
@@ -928,7 +943,13 @@ class JsonFormatter(Formatter):
             json_record["stacktrace"] = record.exc_text or self.formatException(record.exc_info)
 
         return safe_dumps(
-            json_record if _is_redacted(record) or not _ENABLE_SECRET_REDACTION else _redact_json_record(json_record)
+            json_record
+            if _is_redacted(record) or not _ENABLE_SECRET_REDACTION
+            else _redact_json_record(
+                json_record,
+                base64_limit=_get_max_base64_length_stdout_log(),
+                text_limit=_get_max_string_length_stdout_log() if record.levelno >= logging.INFO else 0,
+            )
         )
 
 
