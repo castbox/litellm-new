@@ -2,7 +2,7 @@ import inspect
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Final, Literal, Optional, cast
+from typing import TYPE_CHECKING, Final, Literal, Optional, TypeVar, cast
 
 import httpx
 
@@ -380,6 +380,12 @@ _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
 )
 
 
+_ChatResponseT = TypeVar(
+    "_ChatResponseT",
+    bound=ChatCompletion | Stream[ChatCompletionChunk] | AsyncStream[ChatCompletionChunk],
+)
+
+
 def _raw_chat_response(
     result: ChatCompletion | Stream[ChatCompletionChunk] | AsyncStream[ChatCompletionChunk],
 ) -> LegacyAPIResponse[ChatCompletion]:
@@ -420,11 +426,9 @@ def _build_parse_error(
 
 
 def _parse_chat_completion_response(
-    raw_response: LegacyAPIResponse[ChatCompletion], *, is_stream: bool
-) -> ChatCompletion:
-    raw_headers: Final[Mapping[str, object] | None] = (
-        raw_response.headers if hasattr(raw_response, "headers") else None
-    )
+    raw_response: LegacyAPIResponse[_ChatResponseT], *, is_stream: bool
+) -> _ChatResponseT:
+    raw_headers: Final[Mapping[str, object] | None] = raw_response.headers if hasattr(raw_response, "headers") else None
     try:
         response: Final = raw_response.parse()
     except OpenAIError:
@@ -1133,11 +1137,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 error_headers = getattr(e, "headers", None)
                 if error_headers is None and exception_response:
                     error_headers = getattr(exception_response, "headers", None)
-                message = (
-                    raw_message
-                    if isinstance(raw_message := getattr(e, "message", None), str)
-                    else str(e)
-                )
+                message = raw_message if isinstance(raw_message := getattr(e, "message", None), str) else str(e)
 
                 raise OpenAIError(
                     status_code=status_code,
