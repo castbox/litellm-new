@@ -174,6 +174,7 @@ from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
     CachingDetails,
     CallTypes,
+    ClassifierAudit,
     CostBreakdown,
     CostPerToken,
     CustomPricingLiteLLMParams,
@@ -268,7 +269,9 @@ if TYPE_CHECKING:
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
     from litellm.litellm_core_utils.llm_cost_calc.utils import BilledTokenRates
     from litellm.llms.base_llm.passthrough.transformation import PassthroughStreamCollector
+    from litellm.llms.vertex_ai.gemini.empty_response import VertexResponseSummary
     from litellm.proxy.hooks.autorouter_baseline_cache import BaselineCacheContext, CapturedBaselineObservation
+    from litellm.types.utils import VertexEmptyResponseDiagnostic
 try:
     from litellm_enterprise.enterprise_callbacks.callback_controls import (
         EnterpriseCallbackControls,
@@ -804,6 +807,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.stream = stream
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
+        self.vertex_response: VertexResponseSummary | None = None
+        self.vertex_empty_response: VertexEmptyResponseDiagnostic | None = None
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -1266,6 +1271,8 @@ class Logging(LiteLLMLoggingBaseClass):
         user: str | None = None,
         **additional_params,
     ):
+        self.vertex_response = None
+        self.vertex_empty_response = None
         self.optional_params = optional_params
         if model is not None:
             self.model = model
@@ -2582,6 +2589,42 @@ class Logging(LiteLLMLoggingBaseClass):
 
     _is_sync_litellm_request = is_sync_litellm_request
 
+    def record_vertex_response(self, summary: "VertexResponseSummary") -> None:
+        self.vertex_response = summary
+
+    def record_empty_response(self, *, failed: bool = True) -> None:
+        if self.vertex_response is None:
+            return
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.llms.vertex_ai.gemini.empty_response import diagnostic
+        from litellm.router_utils.fallback_event_handlers import attempt_phase
+
+        params: Final = as_str_mapping(self.model_call_details.get("litellm_params")) or {}
+        metadata: Final = as_str_mapping(params.get("litellm_metadata")) or as_str_mapping(params.get("metadata")) or {}
+        finding: Final = diagnostic(
+            self.vertex_response,
+            self.model_call_details.get("call_type") in ("aresponses", "responses"),
+            attempt_phase(metadata),
+        )
+
+        self.vertex_empty_response = finding
+        group: Final = metadata.get("model_group")
+        info: Final = as_str_mapping(metadata.get("model_info")) or {}
+        deployment: Final = info.get("id")
+        for callback in self._async_failure_callbacks():
+            if not isinstance(callback, CustomLogger):
+                continue
+            try:
+                if isinstance(params, dict) and self.should_run_callback(callback, params, "async_failure_handler"):
+                    callback.log_vertex_empty_response(
+                        finding,
+                        group if isinstance(group, str) else None,
+                        deployment if isinstance(deployment, str) else None,
+                        failed=failed,
+                    )
+            except Exception:  # noqa: BLE001  # callback errors must not replace the provider outcome
+                self._handle_callback_failure(callback)
+
     def _is_assembled_stream_success(self, result=None) -> bool:
         """Final assembled stream export (not a per-chunk success call).
 
@@ -2621,6 +2664,15 @@ class Logging(LiteLLMLoggingBaseClass):
             if self.model_call_details.get("has_dispatched_final_stream_success"):
                 return
             self.model_call_details["has_dispatched_final_stream_success"] = True
+            if (
+                self.vertex_response is not None
+                and isinstance(result, ModelResponse)
+                and self.model_call_details.get("call_type") in ("aresponses", "responses")
+            ):
+                from litellm.litellm_core_utils.model_response_utils import first_chat_completion_choice_has_output
+
+                if not first_chat_completion_choice_has_output(result):
+                    self.record_empty_response(failed=False)
 
         litellm_params: Final = self.model_call_details.get("litellm_params", {}) or {}
         sync_sdk: Final = self.is_sync_litellm_request(litellm_params)
@@ -2829,7 +2881,9 @@ class Logging(LiteLLMLoggingBaseClass):
         """Deprecated alias of mark_logging_complete, kept for callers of the old name"""
         self.mark_logging_complete(event_type=event_type)
 
-    def should_run_callback(self, callback: litellm.CALLBACK_TYPES, litellm_params: dict, event_hook: str) -> bool:
+    def should_run_callback(
+        self, callback: litellm.CALLBACK_TYPES, litellm_params: dict[str, object], event_hook: str
+    ) -> bool:
         if litellm.global_disable_no_log_param:
             return True
 
@@ -7730,7 +7784,7 @@ def get_standard_logging_object_payload(
                     )
                 )
                 if is_classifier_call(call_type or "", litellm_params) and not should_redact_message_logging(kwargs)
-                else EMPTY_MAPPING
+                else ClassifierAudit()
             ),
             id=str(id),
             litellm_call_id=kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
@@ -7816,6 +7870,8 @@ def get_standard_logging_object_payload(
             guardrail_information=metadata.get("standard_logging_guardrail_information", None),
             standard_built_in_tools_params=standard_built_in_tools_params,
         )
+        if logging_obj.vertex_empty_response is not None:
+            return {**payload, "vertex_empty_response": logging_obj.vertex_empty_response}
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting
 
         return payload

@@ -2,7 +2,7 @@
 Utility functions for ModelResponse and ModelResponseStream objects.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 from pydantic import TypeAdapter
@@ -42,6 +42,7 @@ def validate_first_chat_completion_response(
     model_response: object,
     model: str | None,
     llm_provider: str | None = None,
+    on_empty: Callable[[], None] | None = None,
 ) -> None:
     """
     Validate that the first chat completion choice contains usable output.
@@ -49,9 +50,11 @@ def validate_first_chat_completion_response(
     Raises:
         APIResponseValidationError: If the first choice is missing or empty.
     """
-    if _first_chat_completion_choice_has_output(model_response):
+    if first_chat_completion_choice_has_output(model_response):
         return
 
+    if on_empty is not None:
+        on_empty()
     raise APIResponseValidationError(
         message="empty completion response",
         llm_provider=llm_provider or "",
@@ -101,7 +104,7 @@ def validate_non_chat_completion_response(response: object, model: str | None, c
             return
 
 
-def _first_chat_completion_choice_has_output(model_response: object) -> bool:
+def first_chat_completion_choice_has_output(model_response: object) -> bool:
     first_choice: Final = _get_first_choice(model_response)
     if first_choice is None:
         return False

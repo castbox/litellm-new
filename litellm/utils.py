@@ -1797,6 +1797,7 @@ def post_call_processing(
     optional_params: dict | None,
     original_function,
     rules_obj,
+    on_empty: Callable[[], None] | None = None,
 ):
     try:
         if original_response is None:
@@ -1818,6 +1819,7 @@ def post_call_processing(
 
                         validate_first_chat_completion_response(
                             model_response=original_response,
+                            on_empty=on_empty,
                             model=model,
                             llm_provider=getattr(original_response, "_hidden_params", {}).get(
                                 "custom_llm_provider", ""
@@ -2106,7 +2108,10 @@ def client(original_function):
                 return result
 
             ### POST-CALL RULES ###
+            from litellm.litellm_core_utils.litellm_logging import Logging
+
             post_call_processing(
+                on_empty=logging_obj.record_empty_response if isinstance(logging_obj, Logging) else None,
                 original_response=result,
                 model=model or None,
                 optional_params=kwargs,
@@ -2392,7 +2397,10 @@ def client(original_function):
             elif call_type in (CallTypes.arealtime.value, CallTypes.aresponses_websocket.value):
                 return result
             ### POST-CALL RULES ###
+            from litellm.litellm_core_utils.litellm_logging import Logging
+
             post_call_processing(
+                on_empty=logging_obj.record_empty_response if isinstance(logging_obj, Logging) else None,
                 original_response=result,
                 model=model,
                 optional_params=call_kwargs,
@@ -5414,9 +5422,7 @@ def get_optional_params(
     _check_valid_arg(
         supported_params=supported_params or [],
     )
-    if isinstance(provider_config, litellm.AnthropicConfig) or (
-        bedrock_route == "invoke" and "anthropic" in model
-    ):
+    if isinstance(provider_config, litellm.AnthropicConfig) or (bedrock_route == "invoke" and "anthropic" in model):
         config_fields = litellm.AnthropicConfig.take_output_config(passed_params)
         if config_fields and not _should_drop_param(k="output_config", additional_drop_params=additional_drop_params):
             non_default_params["output_config"] = config_fields

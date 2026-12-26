@@ -80,6 +80,7 @@ from litellm.types.utils import (
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
     StandardLoggingZeroCostDiagnostic,
+    VertexEmptyResponseDiagnostic,
 )
 
 if TYPE_CHECKING:
@@ -383,6 +384,15 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
     return UNRECOGNIZED_REQUESTED_MODEL_LABEL
 
 
+def _output_bucket(limit: int | None) -> str:
+    if limit is None:
+        return "unknown"
+    for boundary in (1, 4, 16, 64, 256, 1024, 4096, 16384):
+        if limit <= boundary:
+            return f"le_{boundary}"
+    return "gt_16384"
+
+
 class PrometheusLogger(CustomLogger):
     # Class variables or attributes
 
@@ -403,7 +413,8 @@ class PrometheusLogger(CustomLogger):
         **kwargs,
     ):
         try:
-            from prometheus_client import Counter, Gauge, Histogram
+            from prometheus_client import Counter as PrometheusCounter
+            from prometheus_client import Gauge, Histogram
 
             # Validate the caller-identity mode before any collector registers so an
             # invalid value cannot leave partially-registered metrics behind in the
@@ -442,9 +453,13 @@ class PrometheusLogger(CustomLogger):
             self._series_limits = self._configured_series_limits(multiprocess_mode=_multiproc_dir is not None)
 
             # Create metric factory functions
-            self._counter_factory = self._create_metric_factory(Counter)
+            self._counter_factory: Callable[..., PrometheusCounter | _LabeledMetric | NoOpMetric] = (
+                self._create_metric_factory(PrometheusCounter)
+            )
             self._gauge_factory = self._create_metric_factory(Gauge, shares_overflow_series=False)
-            self._histogram_factory = self._create_metric_factory(Histogram)
+            self._histogram_factory: Callable[..., Histogram | _LabeledMetric | NoOpMetric] = (
+                self._create_metric_factory(Histogram)
+            )
 
             self.litellm_proxy_failed_requests_metric = self._counter_factory(
                 name="litellm_proxy_failed_requests_metric",
@@ -879,6 +894,27 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_requests_metric"),
             )
 
+            self.litellm_vertex_empty_response_total = self._counter_factory(
+                "litellm_vertex_empty_response_total",
+                "Vertex Gemini attempts that failed empty completion validation",
+                labelnames=self.get_labels_for_metric("litellm_vertex_empty_response_total"),
+            )
+            self.litellm_vertex_empty_response_request_shape_total = self._counter_factory(
+                "litellm_vertex_empty_response_request_shape_total",
+                "Outbound generation settings for Vertex Gemini empty completion failures",
+                labelnames=self.get_labels_for_metric("litellm_vertex_empty_response_request_shape_total"),
+            )
+            self.litellm_vertex_empty_response_tokens = self._histogram_factory(
+                "litellm_vertex_empty_response_tokens",
+                "Reported tokens on Vertex Gemini empty completion failures",
+                labelnames=self.get_labels_for_metric("litellm_vertex_empty_response_tokens"),
+                buckets=(0, 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144),
+            )
+            self.litellm_vertex_unvalidated_empty_stream_total = self._counter_factory(
+                "litellm_vertex_unvalidated_empty_stream_total",
+                "Vertex Gemini Responses streams logged as successes with an empty assembled first choice",
+                labelnames=self.get_labels_for_metric("litellm_vertex_unvalidated_empty_stream_total"),
+            )
             self.litellm_zero_cost_requests_total = self._counter_factory(
                 name="litellm_zero_cost_requests_total",
                 documentation=(
@@ -2201,6 +2237,65 @@ class PrometheusLogger(CustomLogger):
             label_context=label_context,
             amount=float(response_cost),
         )
+
+    def log_vertex_empty_response(
+        self, finding: VertexEmptyResponseDiagnostic, group: str | None, deployment: str | None, *, failed: bool
+    ) -> None:
+        from prometheus_client import Counter, Histogram
+
+        router: Final = _get_proxy_llm_router()
+        values: Final = MappingProxyType(
+            {
+                "model_group": group if group and router and router.is_recognized_model(group) else "unknown",
+                "model_id": deployment if deployment and router and router.has_model_id(deployment) else "unknown",
+                "endpoint": finding["endpoint"],
+                "stream": "true" if finding["stream"] else "false",
+                "attempt_phase": finding["attempt_phase"],
+                "finish_reason": finding["finish_reason"],
+                "block_reason": finding["block_reason"],
+                "content_state": finding["content_state"],
+                "output_format": finding["output_format"],
+                "reasoning_effort": finding["reasoning_effort"],
+                "max_output_tokens_bucket": _output_bucket(finding["max_output_tokens"]),
+            }
+        )
+
+        def child(
+            metric: _MetricLike, name: DEFINED_PROMETHEUS_METRICS, token_type: str = ""
+        ) -> MetricWrapperBase | NoOpMetric:
+            if isinstance(metric, NoOpMetric):
+                return metric
+            labels: Final = {
+                key: token_type if key == "token_type" else values[key] for key in self.get_labels_for_metric(name)
+            }
+            return metric.labels(**labels) if labels or isinstance(metric, _LabeledMetric) else metric
+
+        def increment(metric: _MetricLike, name: DEFINED_PROMETHEUS_METRICS) -> None:
+            counter: Final = child(metric, name)
+            if isinstance(counter, Counter):
+                counter.inc()
+
+        if not failed:
+            increment(
+                self.litellm_vertex_unvalidated_empty_stream_total, "litellm_vertex_unvalidated_empty_stream_total"
+            )
+            return
+        increment(self.litellm_vertex_empty_response_total, "litellm_vertex_empty_response_total")
+        increment(
+            self.litellm_vertex_empty_response_request_shape_total, "litellm_vertex_empty_response_request_shape_total"
+        )
+        for kind, count in (
+            ("prompt", finding["prompt"]),
+            ("output", finding["output"]),
+            ("thinking", finding["thinking"]),
+        ):
+            if count is not None and isinstance(
+                histogram := child(
+                    self.litellm_vertex_empty_response_tokens, "litellm_vertex_empty_response_tokens", kind
+                ),
+                Histogram,
+            ):
+                histogram.observe(count)
 
     def _increment_zero_cost_requests_metric(
         self,
