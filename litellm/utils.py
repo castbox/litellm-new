@@ -2477,9 +2477,7 @@ def client(original_function):
                 except Exception as e:
                     raise e
                 try:
-                    await logging_obj.async_failure_handler(
-                        e, traceback_exception, start_time, end_time, provider_attempt=True
-                    )
+                    await logging_obj.async_failure_handler(e, traceback_exception, start_time, end_time)
                 except Exception as e:
                     raise e
 

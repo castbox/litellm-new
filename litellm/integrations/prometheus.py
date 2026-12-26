@@ -928,7 +928,11 @@ class PrometheusLogger(CustomLogger):
             )
             self.litellm_fallback_chain_total = self._counter_factory(
                 "litellm_fallback_chain_total",
-                "Completed fallback chains attributed by original business step and model group",
+                (
+                    "Router fallback chain outcomes by original business step and model group "
+                    "(for streaming requests, counted when the router returns a fallback stream, "
+                    "not when SSE completes)"
+                ),
                 labelnames=self.get_labels_for_metric("litellm_fallback_chain_total"),
             )
             self.litellm_zero_cost_requests_total = self._counter_factory(
@@ -2281,6 +2285,8 @@ class PrometheusLogger(CustomLogger):
     def _step_attempt_labels(
         self, standard_logging_payload: Mapping[str, object], kwargs: Mapping[str, object]
     ) -> Mapping[str, str] | None:
+        if kwargs.get("_dispatched_provider_attempt") is not True:
+            return None
         if standard_logging_payload.get("cache_hit") is True:
             return None
         provider: Final = standard_logging_payload.get("custom_llm_provider")

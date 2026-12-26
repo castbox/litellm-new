@@ -694,7 +694,7 @@ async def test_router_retry_and_fallback_chain_attribution(scenario: str, reques
         messages=messages,
         stream=False,
         call_type="acompletion",
-        start_time=datetime.datetime.now(datetime.timezone.utc),
+        start_time=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
         litellm_call_id=f"call-{scenario}",
         function_id=f"fn-{scenario}",
     )
@@ -777,3 +777,97 @@ async def test_pre_call_failure_and_non_target_endpoint_skip_step_attempts() -> 
     logger.log_failure_event(pre_call_kwargs, None, None, None)
     logger.log_success_event(embedding_kwargs, None, None, None)
     assert samples(ATTEMPTS) == samples(FALLBACK_CHAIN) == ()
+
+
+@pytest.mark.asyncio
+async def test_local_param_validation_failure_in_fallback_chain_does_not_count_upstream_attempt() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "a",
+                "model_info": {"id": "id-a"},
+                "litellm_params": {
+                    "model": MODEL,
+                    "vertex_project": "unit",
+                    "vertex_location": "global",
+                    "api_base": "http://127.0.0.1:1/a",
+                },
+            },
+            {
+                "model_name": "b",
+                "model_info": {"id": "id-b"},
+                "litellm_params": {
+                    "model": MODEL,
+                    "vertex_project": "unit",
+                    "vertex_location": "global",
+                    "api_base": "http://127.0.0.1:1/b",
+                    "reasoning_effort": "invalid",
+                },
+            },
+            {
+                "model_name": "c",
+                "model_info": {"id": "id-c"},
+                "litellm_params": {
+                    "model": MODEL,
+                    "vertex_project": "unit",
+                    "vertex_location": "global",
+                    "api_base": "http://127.0.0.1:1/c",
+                },
+            },
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+        fallbacks=[{"a": ["b", "c"]}],
+    )
+    http_targets: Final[list[str]] = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        if "/a:" in req.url.path:
+            http_targets.append("a")
+            return httpx.Response(500, json={"error": {"message": "upstream 500"}})
+        if "/b:" in req.url.path:
+            http_targets.append("b")
+            return httpx.Response(500, json={"error": {"message": "unexpected b"}})
+        http_targets.append("c")
+        return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("STOP", {"text": "ok"})})
+
+    messages: Final = [{"role": "user", "content": "test"}]
+    logging_obj: Final = Logging(
+        model="a",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None),
+        litellm_call_id="call-abc-local-validation",
+        function_id="fn-abc-local-validation",
+    )
+    try:
+        res: Final = await router.acompletion(
+            model="a",
+            messages=messages,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
+            litellm_logging_obj=logging_obj,
+            metadata={"llm_step": "state_update"},
+        )
+        await asyncio.sleep(0.05)
+    finally:
+        router.discard()
+
+    assert res.choices[0].message.content == "ok"
+    assert http_targets == ["a", "c"]
+    assert {
+        (s.labels["step"], s.labels["model_group"], s.labels["attempt_phase"]): s.value for s in samples(ATTEMPTS)
+    } == {
+        ("state_update", "a", "initial"): 1.0,
+        ("state_update", "c", "fallback"): 1.0,
+    }
+    assert {
+        (
+            s.labels["step"],
+            s.labels["original_model_group"],
+            s.labels["endpoint"],
+            s.labels["stream"],
+            s.labels["outcome"],
+        ): s.value
+        for s in samples(FALLBACK_CHAIN)
+    } == {("state_update", "a", "chat_completions", "false", "succeeded"): 1.0}
