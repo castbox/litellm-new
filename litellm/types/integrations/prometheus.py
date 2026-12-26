@@ -1020,7 +1020,11 @@ class PrometheusMetricLabels:
             metric_name=label_name,
             labels=getattr(PrometheusMetricLabels, label_name),
         )
-        if label_name.startswith("litellm_vertex_"):
+        if label_name in (
+            "litellm_vertex_empty_response_total",
+            "litellm_vertex_empty_response_tokens",
+            "litellm_vertex_unvalidated_empty_stream_total",
+        ):
             return default_labels
         custom_labels: Final = []
 
@@ -1030,6 +1034,9 @@ class PrometheusMetricLabels:
             for label in map(sanitize_prometheus_label_name, litellm.custom_prometheus_metadata_labels)
             if label not in default_labels
         )
+
+        if label_name == "litellm_vertex_empty_response_request_shape_total":
+            return [*default_labels, *custom_labels]
 
         # Add custom tags labels
         custom_labels.extend([sanitize_prometheus_label_name(f"tag_{tag}") for tag in litellm.custom_prometheus_tags])

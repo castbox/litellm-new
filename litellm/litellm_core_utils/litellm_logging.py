@@ -174,7 +174,6 @@ from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
     CachingDetails,
     CallTypes,
-    ClassifierAudit,
     CostBreakdown,
     CostPerToken,
     CustomPricingLiteLLMParams,
@@ -2592,7 +2591,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_vertex_response(self, summary: "VertexResponseSummary") -> None:
         self.vertex_response = summary
 
-    def record_empty_response(self, *, failed: bool = True) -> None:
+    def record_empty_response(self) -> None:
         if self.vertex_response is None:
             return
         from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -2601,31 +2600,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
         params: Final = as_str_mapping(self.model_call_details.get("litellm_params")) or {}
         metadata: Final = as_str_mapping(params.get("litellm_metadata")) or as_str_mapping(params.get("metadata")) or {}
-        finding: Final = diagnostic(
+        self.vertex_empty_response = diagnostic(
             self.vertex_response,
             self.model_call_details.get("call_type") in ("aresponses", "responses"),
             attempt_phase(metadata),
         )
-
-        self.vertex_empty_response = finding
-        group: Final = metadata.get("model_group")
-        info: Final = as_str_mapping(metadata.get("model_info")) or {}
-        deployment: Final = info.get("id")
-        callbacks: Final = self._async_failure_callbacks() if failed else self._async_success_callbacks()
-        hook: Final = "async_failure_handler" if failed else "async_success_handler"
-        for callback in callbacks:
-            if not isinstance(callback, CustomLogger):
-                continue
-            try:
-                if isinstance(params, dict) and self.should_run_callback(callback, params, hook):
-                    callback.log_vertex_empty_response(
-                        finding,
-                        group if isinstance(group, str) else None,
-                        deployment if isinstance(deployment, str) else None,
-                        failed=failed,
-                    )
-            except Exception:  # noqa: BLE001  # callback errors must not replace the provider outcome
-                self._handle_callback_failure(callback)
 
     def _is_assembled_stream_success(self, result=None) -> bool:
         """Final assembled stream export (not a per-chunk success call).
@@ -2674,7 +2653,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 from litellm.litellm_core_utils.model_response_utils import first_chat_completion_choice_has_output
 
                 if not first_chat_completion_choice_has_output(result):
-                    self.record_empty_response(failed=False)
+                    self.record_empty_response()
 
         litellm_params: Final = self.model_call_details.get("litellm_params", {}) or {}
         sync_sdk: Final = self.is_sync_litellm_request(litellm_params)
@@ -2819,7 +2798,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return
 
         try:
-            await self.async_failure_handler(exception, traceback_exception)
+            await self.async_failure_handler(exception, traceback_exception, provider_attempt=True)
         finally:
             if self._should_run_sync_failure_callbacks_for_async_calls():
                 executor.submit(self.failure_handler, exception, traceback_exception)
@@ -2883,9 +2862,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """Deprecated alias of mark_logging_complete, kept for callers of the old name"""
         self.mark_logging_complete(event_type=event_type)
 
-    def should_run_callback(
-        self, callback: litellm.CALLBACK_TYPES, litellm_params: dict[str, object], event_hook: str
-    ) -> bool:
+    def should_run_callback(self, callback: litellm.CALLBACK_TYPES, litellm_params: dict, event_hook: str) -> bool:
         if litellm.global_disable_no_log_param:
             return True
 
@@ -4168,7 +4145,10 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 # print standard logging payload
                 self._emit_stored_standard_logging_payload()
-        callbacks: Final = self._async_success_callbacks()
+        callbacks: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+        )
 
         result = redact_message_input_output_from_logging(
             model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
@@ -4455,12 +4435,6 @@ class Logging(LiteLLMLoggingBaseClass):
                     traceback.format_exc(),
                 )
                 self._handle_callback_failure(callback=callback)
-
-    def _async_success_callbacks(self) -> Sequence[str | Callable[..., object] | CustomLogger]:
-        return self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
 
     def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
         return tuple(
@@ -4775,6 +4749,8 @@ class Logging(LiteLLMLoggingBaseClass):
         traceback_exception: str,
         start_time: datetime.datetime | None = None,
         end_time: datetime.datetime | None = None,
+        *,
+        provider_attempt: bool = False,
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own failure
         logging (including any nested calls its callbacks trigger) is fully done."""
@@ -4784,9 +4760,37 @@ class Logging(LiteLLMLoggingBaseClass):
                 traceback_exception=traceback_exception,
                 start_time=start_time,
                 end_time=end_time,
+                provider_attempt=provider_attempt,
             )
         finally:
             self._restore_correlation_context()
+
+    def _failed_attempt_details(self, exception: Exception) -> Mapping[str, object] | None:
+        if self.vertex_empty_response is None:
+            return None
+        from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+        previous: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
+        if previous is None:
+            return None
+        metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(
+            as_str_mapping(self.model_call_details.get("litellm_params")) or {}
+        )
+        info: Final = as_str_mapping(metadata.get("model_info")) or {}
+        group: Final = metadata.get("model_group")
+        deployment: Final = info.get("id")
+        payload: Final[StandardLoggingPayload] = {
+            **previous,
+            "model_group": group if isinstance(group, str) else "",
+            "model_id": deployment if isinstance(deployment, str) else "",
+            "vertex_empty_response": self.vertex_empty_response,
+        }
+        return {
+            **self.model_call_details,
+            "log_event_type": "failed_attempt",
+            "standard_logging_object": payload,
+            "exception": exception,
+        }
 
     async def _async_failure_handler_body(
         self,
@@ -4794,6 +4798,8 @@ class Logging(LiteLLMLoggingBaseClass):
         traceback_exception: str,
         start_time: datetime.datetime | None = None,
         end_time: datetime.datetime | None = None,
+        *,
+        provider_attempt: bool = False,
     ) -> None:
         """
         Implementing async callbacks, to handle asyncio event loop issues when custom integrations need to use async functions.
@@ -4801,22 +4807,29 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.baseline_cache_context is not None:
             await self.invalidate_baseline_cache_estimate("failed_request")
         await self.special_failure_handlers(exception=exception)
-        if not self.should_run_logging(event_type="async_failure"):  # prevent double logging
+        attempt_only: Final = not self.should_run_logging(event_type="async_failure")
+        if attempt_only and not provider_attempt:
             return
-        start_time, end_time = self._failure_handler_helper_fn(
-            exception=exception,
-            traceback_exception=traceback_exception,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        if not attempt_only:
+            start_time, end_time = self._failure_handler_helper_fn(
+                exception=exception,
+                traceback_exception=traceback_exception,
+                start_time=start_time,
+                end_time=end_time,
+            )
+            self.mark_logging_complete(event_type="async_failure")
+            self._count_image_answer_billed_on_failure()
 
+        details: Final = self._failed_attempt_details(exception) if attempt_only else self.model_call_details
+        if details is None:
+            return
         callbacks: Final = self._async_failure_callbacks()
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 
-        self.mark_logging_complete(event_type="async_failure")
-        self._count_image_answer_billed_on_failure()
         for callback in callbacks:
+            if attempt_only and not isinstance(callback, _get_cached_prometheus_logger()):
+                continue
             try:
                 litellm_params = self.model_call_details.get("litellm_params", {})
                 should_run = self.should_run_callback(
@@ -4828,7 +4841,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     continue
                 if isinstance(callback, CustomLogger):  # custom logger class
                     await callback.async_log_failure_event(
-                        kwargs=self.model_call_details,
+                        kwargs=details,
                         response_obj=result,
                         start_time=start_time,
                         end_time=end_time,
@@ -4838,7 +4851,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     if customLogger is None:
                         customLogger = CustomLogger()
                     await customLogger.async_log_event(
-                        kwargs=self.model_call_details,
+                        kwargs=details,
                         response_obj=result,
                         start_time=start_time,
                         end_time=end_time,
@@ -4853,7 +4866,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 # Track callback logging failures in Prometheus
                 self._handle_callback_failure(callback=callback)
-        await flush_post_call_redis_batches()
+        if not attempt_only:
+            await flush_post_call_redis_batches()
 
     def get_trace_id(self, service_name: Literal["langfuse"]) -> str | None:
         """
@@ -7789,7 +7803,7 @@ def get_standard_logging_object_payload(
                     )
                 )
                 if is_classifier_call(call_type or "", litellm_params) and not should_redact_message_logging(kwargs)
-                else ClassifierAudit()
+                else EMPTY_MAPPING
             ),
             id=str(id),
             litellm_call_id=kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
@@ -7871,12 +7885,11 @@ def get_standard_logging_object_payload(
             error_str=error_str,
             error_information=error_information,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
+            vertex_empty_response=logging_obj.vertex_empty_response,
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
             guardrail_information=metadata.get("standard_logging_guardrail_information", None),
             standard_built_in_tools_params=standard_built_in_tools_params,
         )
-        if logging_obj.vertex_empty_response is not None:
-            return {**payload, "vertex_empty_response": logging_obj.vertex_empty_response}
         # emit_standard_logging_payload(payload) - Moved to success_handler to prevent double emitting
 
         return payload

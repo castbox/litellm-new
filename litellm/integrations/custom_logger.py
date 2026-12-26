@@ -25,7 +25,6 @@ from litellm.types.utils import (
     StandardBatchLineItemsPayload,
     StandardCallbackDynamicParams,
     StandardLoggingPayload,
-    VertexEmptyResponseDiagnostic,
 )
 
 if TYPE_CHECKING:
@@ -153,11 +152,6 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         pass
 
     def log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        pass
-
-    def log_vertex_empty_response(
-        self, finding: VertexEmptyResponseDiagnostic, group: str | None, deployment: str | None, *, failed: bool
-    ) -> None:
         pass
 
     #### ASYNC ####

@@ -1,9 +1,10 @@
+import asyncio
 import datetime
 import json
 from collections.abc import Iterator, Mapping
 from itertools import chain
 from typing import Final
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -13,7 +14,7 @@ from prometheus_client.samples import Sample
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 MODEL: Final = "vertex_ai/gemini-4-argon"
 CORE: Final = "litellm_vertex_empty_response_total"
@@ -31,18 +32,23 @@ SCHEMA: Final = {
 
 
 @pytest.fixture(autouse=True)
-def metrics(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def metrics(monkeypatch: pytest.MonkeyPatch) -> Iterator[asyncio.Event]:
     previous: Final = tuple(REGISTRY._collector_to_names)
     for collector in previous:
         REGISTRY.unregister(collector)
     credentials: Final = Mock(token="synthetic", expired=False, quota_project_id=None)
     try:
-        monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["sensitive"])
+        monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["purpose"])
         logger: Final = PrometheusLogger()
-        monkeypatch.setattr(litellm, "_async_failure_callback", [logger])
+        logged: Final = asyncio.Event()
+
+        async def done(*args: object, **kwargs: object) -> None:
+            logged.set()
+
+        monkeypatch.setattr(litellm, "_async_failure_callback", [logger, done])
         monkeypatch.setattr(litellm, "_async_success_callback", [logger])
         with patch("google.auth.default", return_value=(credentials, "unit")):
-            yield
+            yield logged
     finally:
         for collector in tuple(REGISTRY._collector_to_names):
             REGISTRY.unregister(collector)
@@ -217,7 +223,7 @@ async def test_incomplete_responses_output_survives_business_json_error() -> Non
     ids=["single", "out-of-order"],
 )
 async def test_empty_stream_uses_only_its_terminal_outcome(
-    responses: bool, terminal: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+    responses: bool, terminal: Mapping[str, object], monkeypatch: pytest.MonkeyPatch, metrics: asyncio.Event
 ) -> None:
     upstream: Final = client({"usageMetadata": {"thoughtsTokenCount": 7}}, terminal)
     if responses:
@@ -235,6 +241,7 @@ async def test_empty_stream_uses_only_its_terminal_outcome(
         with pytest.raises(litellm.exceptions.MidStreamFallbackError):
             async for _ in chat:
                 pass
+        await asyncio.wait_for(metrics.wait(), 5)
         (observed,) = samples(CORE)
         assert observed.labels["stream"] == "true"
         assert samples(SKIPPED) == ()
@@ -308,6 +315,7 @@ async def test_output_format_tracks_outbound_settings_without_schema_or_prompt(
         "model_id": "unknown",
         "endpoint": "chat_completions",
         "stream": "false",
+        "purpose": "None",
         "output_format": expected,
         "reasoning_effort": "default",
         "max_output_tokens_bucket": "unknown",
@@ -317,8 +325,10 @@ async def test_output_format_tracks_outbound_settings_without_schema_or_prompt(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["recovered", "failed", "retry"])
 async def test_router_attempts_are_counted_once_when_sharing_a_logger(
-    outcome: str, request: pytest.FixtureRequest
+    outcome: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    ordinary: Final = AsyncMock()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [*litellm._async_failure_callback, ordinary])
     messages: Final = [{"role": "user", "content": "test"}]
     logging_obj: Final = Logging(
         model="a",
@@ -333,6 +343,7 @@ async def test_router_attempts_are_counted_once_when_sharing_a_logger(
         model_list=[
             {
                 "model_name": name,
+                "model_info": {"id": f"id-{name}"},
                 "litellm_params": {
                     "model": MODEL,
                     "vertex_project": "unit",
@@ -367,6 +378,10 @@ async def test_router_attempts_are_counted_once_when_sharing_a_logger(
     else:
         with pytest.raises(litellm.APIResponseValidationError):
             await attempt
+    ordinary.assert_awaited_once()
+    assert {(s.labels["model_group"], s.labels["model_id"]) for s in samples(CORE)} == (
+        {("a", "id-a"), ("b", "id-b")} if outcome == "failed" else {("a", "id-a")}
+    )
     assert {s.labels["attempt_phase"]: s.value for s in samples(CORE)} == (
         {"initial": 1} if outcome == "recovered" else {"initial": 1, "retry" if outcome == "retry" else "fallback": 1}
     )
@@ -393,13 +408,54 @@ async def test_visible_thought_stream_preserves_reasoning_without_counting_failu
 
 
 @pytest.mark.asyncio
-async def test_stream_without_a_filter_finish_chunk_retains_the_raw_safety_reason() -> None:
+async def test_stream_without_a_filter_finish_chunk_retains_the_raw_safety_reason(metrics: asyncio.Event) -> None:
     stream: Final = await litellm.acompletion(
         **request(client(candidate("SAFETY"))), messages=[{"role": "user", "content": "test"}], stream=True
     )
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as failure:
         async for _ in stream:
             pass
+    await asyncio.wait_for(metrics.wait(), 5)
     assert isinstance(failure.value.original_exception, litellm.APIResponseValidationError)
     (event,) = samples(CORE)
     assert (event.value, event.labels["finish_reason"]) == (1, "SAFETY")
+
+
+def test_sync_failure_includes_only_configured_shape_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "failure_callback", litellm._async_failure_callback[:1])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+
+    def reply(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("STOP")})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(reply)) as transport,
+        pytest.raises(litellm.APIResponseValidationError),
+    ):
+        litellm.completion(
+            model=MODEL,
+            api_base="http://127.0.0.1:1/scripted",
+            vertex_project="unit",
+            vertex_location="global",
+            client=HTTPHandler(client=transport),
+            messages=[{"role": "user", "content": "test"}],
+            metadata={"metadata": {"purpose": "qa", "private": "secret"}},
+        )
+    (shape,) = samples(SHAPE)
+    assert shape.labels["purpose"] == "qa"
+    assert "private" not in shape.labels
+    (event,) = samples(CORE)
+    assert event.value == 1 and "purpose" not in event.labels
+    assert all("purpose" not in sample.labels for sample in samples(TOKENS + "_count"))
+
+
+@pytest.mark.asyncio
+async def test_invalid_key_guard_skips_empty_response_metrics() -> None:
+    logger: Final = litellm._async_failure_callback[0]
+    denied: Final = litellm.AuthenticationError(message="unauthorized", llm_provider="vertex_ai", model=MODEL)
+    kwargs: Final = {"standard_logging_object": {"vertex_empty_response": {}}, "exception": denied}
+    await logger.async_log_failure_event(kwargs, None, None, None)
+    logger.log_failure_event(kwargs, None, None, None)
+    await logger.async_log_success_event(kwargs, None, None, None)
+    logger.log_success_event(kwargs, None, None, None)
+    assert samples(CORE) == samples(SHAPE) == samples(SKIPPED) == ()

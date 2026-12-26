@@ -45,6 +45,7 @@ from litellm.integrations.prometheus_helpers.shared_prometheus_series_admissions
     SharedPrometheusSeriesAdmissions,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
 )
@@ -382,6 +383,9 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
     ):
         return requested_model
     return UNRECOGNIZED_REQUESTED_MODEL_LABEL
+
+
+_VERTEX_DIAGNOSTIC: Final = TypeAdapter(VertexEmptyResponseDiagnostic)
 
 
 def _output_bucket(limit: int | None) -> str:
@@ -1581,6 +1585,9 @@ class PrometheusLogger(CustomLogger):
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
 
+        if standard_logging_payload.get("vertex_empty_response") is not None:
+            self._record_vertex_empty_response(standard_logging_payload, failed=False)
+
         model: Final = kwargs.get("model", "")
         litellm_params: Final = kwargs.get("litellm_params", {}) or {}
         _metadata: Final = litellm_params.get("metadata") or {}
@@ -2238,16 +2245,37 @@ class PrometheusLogger(CustomLogger):
             amount=float(response_cost),
         )
 
-    def log_vertex_empty_response(
-        self, finding: VertexEmptyResponseDiagnostic, group: str | None, deployment: str | None, *, failed: bool
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
+        self._log_vertex_event(kwargs, failed=True)
+
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._log_vertex_event(kwargs, failed=False)
+
+    def _log_vertex_event(self, kwargs: Mapping[str, object], *, failed: bool) -> None:
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+        if not payload or payload.get("vertex_empty_response") is None:
+            return
+        if isinstance(kwargs, dict) and self._should_skip_metrics_for_invalid_key(kwargs=kwargs):
+            return
+        self._record_vertex_empty_response(payload, failed=failed)
+
+    def _record_vertex_empty_response(self, standard_logging_payload: Mapping[str, object], *, failed: bool) -> None:
         from prometheus_client import Counter, Histogram
 
-        router: Final = _get_proxy_llm_router()
+        finding: Final = _VERTEX_DIAGNOSTIC.validate_python(standard_logging_payload.get("vertex_empty_response"))
+        group: Final = standard_logging_payload.get("model_group")
+        deployment: Final = standard_logging_payload.get("model_id")
+        routed: Final = finding["attempt_phase"] != "unknown"
         values: Final = MappingProxyType(
             {
-                "model_group": group if group and router and router.is_recognized_model(group) else "unknown",
-                "model_id": deployment if deployment and router and router.has_model_id(deployment) else "unknown",
+                "model_group": _bounded_requested_model_label(group, router_originated=True)
+                if routed and group
+                else "unknown",
+                "model_id": deployment if routed and isinstance(deployment, str) and deployment else "unknown",
                 "endpoint": finding["endpoint"],
                 "stream": "true" if finding["stream"] else "false",
                 "attempt_phase": finding["attempt_phase"],
@@ -2265,8 +2293,24 @@ class PrometheusLogger(CustomLogger):
         ) -> MetricWrapperBase | NoOpMetric:
             if isinstance(metric, NoOpMetric):
                 return metric
+            supported: Final = self.get_labels_for_metric(name)
+            extra: Final = [key for key in supported if key not in values and key != "token_type"]
+            custom: Final = (
+                prometheus_label_factory(
+                    supported_enum_labels=extra,
+                    enum_values=UserAPIKeyLabelValues(
+                        custom_metadata_labels=get_custom_labels_from_metadata(
+                            metadata=_get_combined_custom_metadata_from_standard_logging_payload(
+                                {"metadata": standard_logging_payload.get("metadata")}
+                            )
+                        )
+                    ),
+                )
+                if extra
+                else {}
+            )
             labels: Final = {
-                key: token_type if key == "token_type" else values[key] for key in self.get_labels_for_metric(name)
+                key: token_type if key == "token_type" else values.get(key, custom.get(key)) for key in supported
             }
             return metric.labels(**labels) if labels or isinstance(metric, _LabeledMetric) else metric
 
@@ -2730,6 +2774,11 @@ class PrometheusLogger(CustomLogger):
 
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
+
+        if standard_logging_payload and standard_logging_payload.get("vertex_empty_response") is not None:
+            self._record_vertex_empty_response(standard_logging_payload, failed=True)
+            if kwargs.get("log_event_type") == "failed_attempt":
+                return
 
         model: Final = kwargs.get("model", "")
 
@@ -5064,7 +5113,7 @@ def prometheus_label_factory(
     tag: str | None = None,
     *,
     label_context: PrometheusLabelFactoryContext | None = None,
-) -> dict:
+) -> dict[str, str | None]:
     """
     Returns a dictionary of label + values for prometheus.
 

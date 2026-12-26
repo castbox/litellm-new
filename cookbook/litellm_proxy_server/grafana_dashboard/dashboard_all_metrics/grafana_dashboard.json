@@ -6646,121 +6646,17 @@
       "type": "timeseries"
     },
     {
-      "collapsed": false,
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 456
-      },
       "id": 117,
-      "panels": [],
-      "title": "Vertex Gemini empty responses",
-      "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 457
-      },
-      "id": 118,
+      "title": "Vertex Gemini empty responses and token observations per second",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 456},
       "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (finish_reason, block_reason, content_state) (rate(litellm_vertex_empty_response_total[$__rate_interval]))",
-          "legendFormat": "{{finish_reason}} / {{block_reason}} / {{content_state}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Empty completion failures per second by reason",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 457
-      },
-      "id": 119,
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (endpoint, stream, output_format) (rate(litellm_vertex_empty_response_request_shape_total[$__rate_interval]))",
-          "legendFormat": "{{endpoint}} / stream={{stream}} / {{output_format}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Empty completion failures per second by request format",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 465
-      },
-      "id": 120,
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "histogram_quantile(0.95, sum by (le, token_type) (rate(litellm_vertex_empty_response_tokens_bucket[$__rate_interval])))",
-          "legendFormat": "{{token_type}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Tokens per empty completion failure, p95",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 465
-      },
-      "id": 121,
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "expr": "sum by (finish_reason, content_state) (rate(litellm_vertex_unvalidated_empty_stream_total[$__rate_interval]))",
-          "legendFormat": "{{finish_reason}} / {{content_state}}",
-          "refId": "A"
-        }
-      ],
-      "title": "Empty Responses streams logged as successes per second",
-      "type": "timeseries"
+        {"refId": "A", "expr": "sum by (finish_reason) (rate(litellm_vertex_empty_response_total[$__rate_interval]))", "legendFormat": "Failures {{finish_reason}}"},
+        {"refId": "B", "expr": "sum by (output_format) (rate(litellm_vertex_empty_response_request_shape_total[$__rate_interval]))", "legendFormat": "Failures {{output_format}}"},
+        {"refId": "C", "expr": "sum by (token_type) (rate(litellm_vertex_empty_response_tokens_count[$__rate_interval]))", "legendFormat": "Observations {{token_type}}"},
+        {"refId": "D", "expr": "sum(rate(litellm_vertex_unvalidated_empty_stream_total[$__rate_interval]))", "legendFormat": "Unvalidated streams"}
+      ]
     }
   ],
   "preload": false,
