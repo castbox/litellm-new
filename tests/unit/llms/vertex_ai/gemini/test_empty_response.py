@@ -281,12 +281,26 @@ async def test_google_ai_studio_empty_response_is_not_vertex() -> None:
 
 
 @pytest.mark.asyncio
-async def test_structured_generation_labels_do_not_include_schema_or_prompt() -> None:
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, "text"),
+        ({"response_format": SCHEMA}, "json_schema"),
+        ({"response_format": {"type": "json_object"}}, "json_object"),
+        ({"modalities": ["audio"]}, "other"),
+        ({"modalities": ["text", "image"]}, "other"),
+        ({"modalities": ["text"]}, "text"),
+        ({"response_mime_type": "text/x.enum", "response_schema": {"type": "STRING", "enum": ["a", "b"]}}, "other"),
+    ],
+)
+async def test_output_format_tracks_outbound_settings_without_schema_or_prompt(
+    options: Mapping[str, object], expected: str
+) -> None:
     with pytest.raises(litellm.APIResponseValidationError):
         await litellm.acompletion(
             **request(client(candidate("STOP"))),
             messages=[{"role": "user", "content": "private"}],
-            response_format=SCHEMA,
+            **options,
         )
     (shape,) = samples(SHAPE)
     assert shape.labels == {
@@ -294,7 +308,7 @@ async def test_structured_generation_labels_do_not_include_schema_or_prompt() ->
         "model_id": "unknown",
         "endpoint": "chat_completions",
         "stream": "false",
-        "output_format": "json_schema",
+        "output_format": expected,
         "reasoning_effort": "default",
         "max_output_tokens_bucket": "unknown",
     }

@@ -35,25 +35,27 @@ def _count(value: object, previous: int | None = None) -> int | None:
 
 
 def _format(config: Mapping[str, object]) -> str:
+    modalities: Final = config.get("responseModalities") or config.get("response_modalities")
+    if modalities and modalities != ["TEXT"]:
+        return "other"
     response: Final = as_str_mapping(config.get("responseFormat") or config.get("response_format")) or {}
     text: Final = as_str_mapping(response.get("text")) or {}
-    if "schema" in text or any(
-        config.get(key) is not None
-        for key in ("response_schema", "responseSchema", "response_json_schema", "responseJsonSchema")
-    ):
-        return "json_schema"
-    match (
+    if response and (not text or "audio" in response or "image" in response):
+        return "other"
+    mime: Final = (
         text.get("mimeType")
         or text.get("mime_type")
         or config.get("response_mime_type")
         or config.get("responseMimeType")
+    )
+    if mime not in (None, "application/json", "APPLICATION_JSON"):
+        return "text" if mime in ("text/plain", "TEXT_PLAIN") else "other"
+    if text.get("schema") is not None or any(
+        config.get(key) is not None
+        for key in ("response_schema", "responseSchema", "response_json_schema", "responseJsonSchema")
     ):
-        case "application/json" | "APPLICATION_JSON":
-            return "json_object"
-        case None | "text/plain" | "TEXT_PLAIN":
-            return "other" if response and not text else "text"
-        case _:
-            return "other"
+        return "json_schema"
+    return "json_object" if mime else "text"
 
 
 def _effort(config: Mapping[str, object]) -> str:
@@ -94,7 +96,9 @@ class VertexResponseSummary:
 
 
 def request_summary(body: Mapping[str, object], *, stream: bool = False) -> VertexResponseSummary:
-    config: Final = as_str_mapping(body.get("generationConfig") or body.get("generation_config")) or {}
+    config: Final = as_str_mapping(body.get("generationConfig") or body.get("generation_config"))
+    if not config:
+        return VertexResponseSummary(stream, "text", "default")
     return VertexResponseSummary(
         stream, _format(config), _effort(config), _count(config.get("max_output_tokens", config.get("maxOutputTokens")))
     )
