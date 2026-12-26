@@ -101,6 +101,12 @@ def request(provider: AsyncHTTPHandler) -> Mapping[str, object]:
         (candidate("MALFORMED_FUNCTION_CALL"), "MALFORMED_FUNCTION_CALL", "none", "empty_content"),
         ({"candidates": [{"finishReason": "STOP"}]}, "STOP", "none", "empty_content"),
         ({"candidates": [{"content": {"role": "model"}}]}, "none", "none", "empty_content"),
+        (
+            {"candidates": [{"index": 0}, {"index": 1, "finishReason": "MAX_TOKENS"}]},
+            "MAX_TOKENS",
+            "none",
+            "empty_content",
+        ),
         ({"candidates": []}, "none", "none", "no_candidates"),
         ({}, "none", "none", "no_candidates"),
         ({"promptFeedback": {"blockReason": "SAFETY"}}, "none", "SAFETY", "no_candidates"),
@@ -197,8 +203,23 @@ async def test_incomplete_responses_output_survives_business_json_error() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("responses", [False, True])
-async def test_empty_stream_uses_only_its_terminal_outcome(responses: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    upstream: Final = client({"usageMetadata": {"thoughtsTokenCount": 7}}, candidate("MAX_TOKENS"))
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        candidate("MAX_TOKENS"),
+        {
+            "candidates": [
+                {"index": 1, "finishReason": "MAX_TOKENS", "content": {"parts": [{"text": ""}]}},
+                {"index": 0, "finishReason": "STOP", "content": {"parts": [{"text": "other choice"}]}},
+            ]
+        },
+    ],
+    ids=["single", "out-of-order"],
+)
+async def test_empty_stream_uses_only_its_terminal_outcome(
+    responses: bool, terminal: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream: Final = client({"usageMetadata": {"thoughtsTokenCount": 7}}, terminal)
     if responses:
         monkeypatch.setattr(litellm, "_async_failure_callback", [])
         stream: Final = await litellm.aresponses(**request(upstream), input="test", stream=True)

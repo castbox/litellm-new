@@ -6,6 +6,8 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.types.llms.vertex_ai import GeminiFinishReason, GenerateContentResponseBody
 from litellm.types.utils import VertexEmptyResponseDiagnostic
 
+from .transformation import candidate_emits_choice
+
 _FINISH: Final = frozenset(get_args(GeminiFinishReason))
 _BLOCK: Final = frozenset(
     {
@@ -121,18 +123,16 @@ def _output_kind(part: object) -> str | None:
             return None
 
 
-def _first_choice(candidates: Sequence[object], stream: bool) -> Mapping[str, object]:
+def _first_choice(candidates: Sequence[object]) -> Mapping[str, object]:
     for candidate in candidates:
-        if (fields := as_str_mapping(candidate)) is None:
-            continue
-        if not stream or fields.get("index", 0) == 0:
+        if (fields := as_str_mapping(candidate)) is not None and candidate_emits_choice(fields):
             return fields
     return {}
 
 
 def summarize(previous: VertexResponseSummary, body: GenerateContentResponseBody) -> VertexResponseSummary:
     candidates: Final = as_object_list(body.get("candidates")) or ()
-    first: Final = _first_choice(candidates, previous.stream)
+    first: Final = _first_choice(candidates)
     content: Final = as_str_mapping(first.get("content")) or {}
     parts: Final = as_object_list(content.get("parts")) or ()
     usage: Final = as_str_mapping(body.get("usageMetadata")) or {}

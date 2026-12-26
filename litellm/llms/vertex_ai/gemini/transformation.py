@@ -104,6 +104,10 @@ _GEMINI_MIME_TYPE_ALIASES: Final[dict[str, str]] = {
 }
 
 
+def candidate_emits_choice(candidate: Mapping[str, object]) -> bool:
+    return "content" in candidate or "finishReason" in candidate
+
+
 def _apply_gemini_mime_type_aliases(mime_type: str) -> str:
     """Normalize known MIME aliases only; does not consult the file-type registry.
 

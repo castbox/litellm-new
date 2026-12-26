@@ -159,6 +159,7 @@ from .streamed_function_call_args import (
 )
 from .transformation import (
     async_transform_request_body,
+    candidate_emits_choice,
     gemini_convert_messages_with_history,
     sync_transform_request_body,
 )
@@ -2822,7 +2823,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         citation_metadata: Final[list] = []
 
         for idx, candidate in enumerate(_candidates):
-            if "content" not in candidate and "finishReason" not in candidate:
+            if not candidate_emits_choice(candidate):
                 continue
 
             image_response: list[ImageURLListItem] | None = None
