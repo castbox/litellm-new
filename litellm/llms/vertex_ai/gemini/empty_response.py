@@ -1,9 +1,9 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, get_args
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.llms.vertex_ai import GeminiFinishReason, GenerateContentResponseBody, HttpxPartType
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.types.llms.vertex_ai import GeminiFinishReason, GenerateContentResponseBody
 from litellm.types.utils import VertexEmptyResponseDiagnostic
 
 _FINISH: Final = frozenset(get_args(GeminiFinishReason))
@@ -98,37 +98,47 @@ def request_summary(body: Mapping[str, object], *, stream: bool = False) -> Vert
     )
 
 
-def _output_kind(part: HttpxPartType) -> str | None:
-    text: Final = part.get("text")
+def _output_kind(part: object) -> str | None:
+    fields: Final = as_str_mapping(part)
+    if not fields:
+        return None
+    text: Final = fields.get("text")
     if isinstance(text, str) and text and not text.isspace():
-        return "thought" if part.get("thought") else "text"
-    if (as_str_mapping(part.get("functionCall")) or {}).get("name") or part.get("toolCall"):
-        return "tool"
-    if (
-        (as_str_mapping(part.get("inlineData")) or {}).get("data")
-        or part.get("fileData")
-        or part.get("executableCode")
-        or part.get("codeExecutionResult")
-        or part.get("toolResponse")
-        or part.get("functionResponse")
-    ):
-        return "other"
-    return None
+        return "thought" if fields.get("thought") is True else "text"
+    match fields:
+        case {"functionCall": {"name": str() as name}} | {"toolCall": {"toolType": str() as name}} if name:
+            return "tool"
+        case (
+            {"inlineData": {"data": str() as value}}
+            | {"fileData": {"fileUri": str() as value}}
+            | {"executableCode": {"code": str() as value}}
+            | {"codeExecutionResult": {"outcome": str() as value}}
+            | {"toolResponse": {"toolType": str() as value}}
+            | {"functionResponse": {"name": str() as value}}
+        ) if value:
+            return "other"
+        case _:
+            return None
+
+
+def _first_choice(candidates: Sequence[object], stream: bool) -> Mapping[str, object]:
+    for candidate in candidates:
+        if (fields := as_str_mapping(candidate)) is None:
+            continue
+        if not stream or fields.get("index", 0) == 0:
+            return fields
+    return {}
 
 
 def summarize(previous: VertexResponseSummary, body: GenerateContentResponseBody) -> VertexResponseSummary:
-    candidates: Final = body.get("candidates") or ()
-    first: Final = (
-        candidates[0]
-        if candidates and not previous.stream
-        else next((c for c in candidates if c.get("index", 0) == 0), None)
-    )
-    content: Final = first.get("content") if first else None
-    parts: Final = (content.get("parts") or ()) if content else ()
-    usage: Final = body.get("usageMetadata")
-    feedback: Final = body.get("promptFeedback")
+    candidates: Final = as_object_list(body.get("candidates")) or ()
+    first: Final = _first_choice(candidates, previous.stream)
+    content: Final = as_str_mapping(first.get("content")) or {}
+    parts: Final = as_object_list(content.get("parts")) or ()
+    usage: Final = as_str_mapping(body.get("usageMetadata")) or {}
+    feedback: Final = as_str_mapping(body.get("promptFeedback")) or {}
     outputs: Final = previous.outputs.union(kind for kind in map(_output_kind, parts) if kind is not None)
-    finish: Final = _reason(first.get("finishReason") if first else None, _FINISH, previous.finish)
+    finish: Final = _reason(first.get("finishReason"), _FINISH, previous.finish)
     if previous.parts and outputs == previous.outputs and finish == previous.finish and not usage and not feedback:
         return previous
     return VertexResponseSummary(
@@ -137,14 +147,14 @@ def summarize(previous: VertexResponseSummary, body: GenerateContentResponseBody
         previous.reasoning_effort,
         previous.limit,
         finish=finish,
-        block=_reason(feedback.get("blockReason") if feedback else None, _BLOCK, previous.block),
+        block=_reason(feedback.get("blockReason"), _BLOCK, previous.block),
         candidates=previous.candidates or bool(candidates),
         parts=previous.parts or bool(parts),
         outputs=outputs,
-        prompt=_count(usage.get("promptTokenCount") if usage else None, previous.prompt),
-        output=_count(usage.get("candidatesTokenCount") if usage else None, previous.output),
-        thinking=_count(usage.get("thoughtsTokenCount") if usage else None, previous.thinking),
-        total=_count(usage.get("totalTokenCount") if usage else None, previous.total),
+        prompt=_count(usage.get("promptTokenCount"), previous.prompt),
+        output=_count(usage.get("candidatesTokenCount"), previous.output),
+        thinking=_count(usage.get("thoughtsTokenCount"), previous.thinking),
+        total=_count(usage.get("totalTokenCount"), previous.total),
     )
 
 

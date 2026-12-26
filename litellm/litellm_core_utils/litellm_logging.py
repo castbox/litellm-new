@@ -2611,11 +2611,13 @@ class Logging(LiteLLMLoggingBaseClass):
         group: Final = metadata.get("model_group")
         info: Final = as_str_mapping(metadata.get("model_info")) or {}
         deployment: Final = info.get("id")
-        for callback in self._async_failure_callbacks():
+        callbacks: Final = self._async_failure_callbacks() if failed else self._async_success_callbacks()
+        hook: Final = "async_failure_handler" if failed else "async_success_handler"
+        for callback in callbacks:
             if not isinstance(callback, CustomLogger):
                 continue
             try:
-                if isinstance(params, dict) and self.should_run_callback(callback, params, "async_failure_handler"):
+                if isinstance(params, dict) and self.should_run_callback(callback, params, hook):
                     callback.log_vertex_empty_response(
                         finding,
                         group if isinstance(group, str) else None,
@@ -4166,10 +4168,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 # print standard logging payload
                 self._emit_stored_standard_logging_payload()
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
+        callbacks: Final = self._async_success_callbacks()
 
         result = redact_message_input_output_from_logging(
             model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
@@ -4456,6 +4455,12 @@ class Logging(LiteLLMLoggingBaseClass):
                     traceback.format_exc(),
                 )
                 self._handle_callback_failure(callback=callback)
+
+    def _async_success_callbacks(self) -> Sequence[str | Callable[..., object] | CustomLogger]:
+        return self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+        )
 
     def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
         return tuple(

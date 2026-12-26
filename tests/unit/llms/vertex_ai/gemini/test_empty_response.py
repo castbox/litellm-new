@@ -38,7 +38,9 @@ def metrics(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     credentials: Final = Mock(token="synthetic", expired=False, quota_project_id=None)
     try:
         monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["sensitive"])
-        monkeypatch.setattr(litellm, "_async_failure_callback", [PrometheusLogger()])
+        logger: Final = PrometheusLogger()
+        monkeypatch.setattr(litellm, "_async_failure_callback", [logger])
+        monkeypatch.setattr(litellm, "_async_success_callback", [logger])
         with patch("google.auth.default", return_value=(credentials, "unit")):
             yield
     finally:
@@ -87,6 +89,14 @@ def request(provider: AsyncHTTPHandler) -> Mapping[str, object]:
         (candidate("MAX_TOKENS"), "MAX_TOKENS", "none", "empty_content"),
         (candidate("SAFETY"), "SAFETY", "none", "empty_content"),
         (candidate("SAFETY", {"text": "private"}), "SAFETY", "none", "lost_in_translation"),
+        ({"candidates": [{"finishReason": "SAFETY", "content": {"parts": [None]}}]}, "SAFETY", "none", "empty_content"),
+        (candidate("SAFETY", {"fileData": {"mimeType": "image/png"}}), "SAFETY", "none", "empty_content"),
+        (
+            candidate("SAFETY", {"fileData": {"fileUri": "gs://example/result"}}),
+            "SAFETY",
+            "none",
+            "lost_in_translation",
+        ),
         (candidate("RECITATION"), "RECITATION", "none", "empty_content"),
         (candidate("MALFORMED_FUNCTION_CALL"), "MALFORMED_FUNCTION_CALL", "none", "empty_content"),
         ({"candidates": [{"finishReason": "STOP"}]}, "STOP", "none", "empty_content"),
@@ -187,9 +197,10 @@ async def test_incomplete_responses_output_survives_business_json_error() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("responses", [False, True])
-async def test_empty_stream_uses_only_its_terminal_outcome(responses: bool) -> None:
+async def test_empty_stream_uses_only_its_terminal_outcome(responses: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     upstream: Final = client({"usageMetadata": {"thoughtsTokenCount": 7}}, candidate("MAX_TOKENS"))
     if responses:
+        monkeypatch.setattr(litellm, "_async_failure_callback", [])
         stream: Final = await litellm.aresponses(**request(upstream), input="test", stream=True)
         events: Final = [event.type async for event in stream]
         await stream.litellm_logging_obj.stream_success_logged()
@@ -229,6 +240,7 @@ async def test_empty_intermediate_chunks_and_incomplete_text_are_not_failures(te
 @pytest.mark.asyncio
 async def test_disabled_callback_preserves_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
     with pytest.raises(litellm.APIResponseValidationError):
         await litellm.acompletion(**request(client(candidate("STOP"))), messages=[{"role": "user", "content": "test"}])
     assert samples(CORE) == ()
@@ -278,7 +290,7 @@ async def test_router_attempts_are_counted_once_when_sharing_a_logger(
         messages=messages,
         stream=False,
         call_type="acompletion",
-        start_time=datetime.datetime.now(datetime.timezone.utc),
+        start_time=datetime.datetime.now(),
         litellm_call_id="test",
         function_id="test",
     )
