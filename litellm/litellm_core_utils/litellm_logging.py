@@ -808,6 +808,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.call_type = call_type
         self.vertex_response: VertexResponseSummary | None = None
         self.vertex_empty_response: VertexEmptyResponseDiagnostic | None = None
+        self._pending_provider_attempt: bool = False
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -1272,6 +1273,8 @@ class Logging(LiteLLMLoggingBaseClass):
     ):
         self.vertex_response = None
         self.vertex_empty_response = None
+        self._pending_provider_attempt = False
+        self.model_call_details["_dispatched_provider_attempt"] = False
         self.optional_params = optional_params
         if model is not None:
             self.model = model
@@ -1767,6 +1770,8 @@ class Logging(LiteLLMLoggingBaseClass):
             # A proxy-gate failure (auth, rate limit, client disconnect) fires pre_call for its callbacks
             # without any provider handoff, so it must not stamp the handoff instants.
             if LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL not in self.model_call_details:
+                self._pending_provider_attempt = True
+                self.model_call_details["_dispatched_provider_attempt"] = True
                 self.model_call_details["api_call_start_time"] = datetime.datetime.now()
                 # Set-once first provider-handoff instant. api_call_start_time
                 # is overwritten on every retry, so it can't measure one-time
@@ -2798,14 +2803,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return
 
         try:
-            if (
-                self.stream
-                and self.vertex_empty_response is not None
-                and isinstance(exception, litellm.APIResponseValidationError)
-            ):
-                await self.async_failure_handler(exception, traceback_exception, provider_attempt=True)
-            else:
-                await self.async_failure_handler(exception, traceback_exception)
+            await self.async_failure_handler(exception, traceback_exception)
         finally:
             if self._should_run_sync_failure_callbacks_for_async_calls():
                 executor.submit(self.failure_handler, exception, traceback_exception)
@@ -3978,6 +3976,10 @@ class Logging(LiteLLMLoggingBaseClass):
             event_type="async_success"
         ):  # prevent double logging (non-streaming)
             return
+        if not self.stream or self._is_assembled_stream_success(result):
+            dispatched_provider_attempt: Final = self._pending_provider_attempt
+            self._pending_provider_attempt = False
+            self.model_call_details["_dispatched_provider_attempt"] = dispatched_provider_attempt
 
         ## CALCULATE COST FOR BATCH JOBS
         if self.call_type == CallTypes.aretrieve_batch.value and isinstance(result, LiteLLMBatch):
@@ -4756,8 +4758,6 @@ class Logging(LiteLLMLoggingBaseClass):
         traceback_exception: str,
         start_time: datetime.datetime | None = None,
         end_time: datetime.datetime | None = None,
-        *,
-        provider_attempt: bool = False,
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own failure
         logging (including any nested calls its callbacks trigger) is fully done."""
@@ -4767,15 +4767,13 @@ class Logging(LiteLLMLoggingBaseClass):
                 traceback_exception=traceback_exception,
                 start_time=start_time,
                 end_time=end_time,
-                provider_attempt=provider_attempt,
             )
         finally:
             self._restore_correlation_context()
 
     def _failed_attempt_details(self, exception: Exception) -> Mapping[str, object] | None:
-        if self.vertex_empty_response is None:
-            return None
         from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.llms.vertex_ai.gemini.empty_response import normalize_llm_step
 
         previous: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
         if previous is None:
@@ -4790,11 +4788,13 @@ class Logging(LiteLLMLoggingBaseClass):
             **previous,
             "model_group": group if isinstance(group, str) else "",
             "model_id": deployment if isinstance(deployment, str) else "",
+            "llm_step": normalize_llm_step(metadata.get("llm_step")),
             "vertex_empty_response": self.vertex_empty_response,
         }
         return {
             **self.model_call_details,
             "log_event_type": "failed_attempt",
+            "_dispatched_provider_attempt": True,
             "standard_logging_object": payload,
             "exception": exception,
         }
@@ -4805,8 +4805,6 @@ class Logging(LiteLLMLoggingBaseClass):
         traceback_exception: str,
         start_time: datetime.datetime | None = None,
         end_time: datetime.datetime | None = None,
-        *,
-        provider_attempt: bool = False,
     ) -> None:
         """
         Implementing async callbacks, to handle asyncio event loop issues when custom integrations need to use async functions.
@@ -4814,9 +4812,12 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.baseline_cache_context is not None:
             await self.invalidate_baseline_cache_estimate("failed_request")
         await self.special_failure_handlers(exception=exception)
+        dispatched_provider_attempt: Final = self._pending_provider_attempt
+        self._pending_provider_attempt = False
         attempt_only: Final = not self.should_run_logging(event_type="async_failure")
-        if attempt_only and not provider_attempt:
+        if attempt_only and not dispatched_provider_attempt:
             return
+        self.model_call_details["_dispatched_provider_attempt"] = dispatched_provider_attempt
         if not attempt_only:
             start_time, end_time = self._failure_handler_helper_fn(
                 exception=exception,
@@ -7799,6 +7800,8 @@ def get_standard_logging_object_payload(
             )
         )
 
+        from litellm.llms.vertex_ai.gemini.empty_response import normalize_llm_step
+
         payload: Final[StandardLoggingPayload] = StandardLoggingPayload(
             **(
                 classifier_audit_fields(
@@ -7892,6 +7895,7 @@ def get_standard_logging_object_payload(
             error_str=error_str,
             error_information=error_information,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
+            llm_step=normalize_llm_step(metadata.get("llm_step")),
             vertex_empty_response=logging_obj.vertex_empty_response,
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
             guardrail_information=metadata.get("standard_logging_guardrail_information", None),

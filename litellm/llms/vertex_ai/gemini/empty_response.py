@@ -22,6 +22,53 @@ _BLOCK: Final = frozenset(
     }
 )
 _LEVELS: Final = frozenset({"minimal", "low", "medium", "high", "xhigh", "none"})
+LLM_STEP_HEADER: Final = "x-llm-step"
+LLM_STEP_VALUES: Final = frozenset(
+    {
+        "main_reply",
+        "smart_reply",
+        "state_update",
+        "memory_summary",
+        "tts_annotation",
+    }
+)
+_CHAT_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
+_RESPONSES_CALL_TYPES: Final = frozenset(
+    {"responses", "aresponses", "aresponses_api_with_mcp", "aresponses_with_streaming_fallbacks"}
+)
+
+
+def normalize_llm_step(value: object) -> str:
+    if not isinstance(value, str):
+        return "unknown"
+    normalized: Final = value.strip()
+    return normalized if normalized in LLM_STEP_VALUES else "unknown"
+
+
+def extract_llm_step_from_headers(headers: object) -> str:
+    getlist: Final = getattr(headers, "getlist", None)
+    if callable(getlist):
+        raw_values: Final = getlist(LLM_STEP_HEADER)
+        if not isinstance(raw_values, Sequence) or isinstance(raw_values, (str, bytes)) or len(raw_values) != 1:
+            return "unknown"
+        return normalize_llm_step(raw_values[0])
+    if isinstance(headers, Mapping):
+        matches: Final = tuple(
+            value for key, value in headers.items() if isinstance(key, str) and key.lower() == LLM_STEP_HEADER
+        )
+        return normalize_llm_step(matches[0]) if len(matches) == 1 else "unknown"
+    return "unknown"
+
+
+def step_endpoint_from_call_type(call_type: object) -> str | None:
+    if not isinstance(call_type, str):
+        return None
+    normalized: Final = call_type.lstrip("_")
+    if normalized in _RESPONSES_CALL_TYPES:
+        return "responses"
+    if normalized in _CHAT_CALL_TYPES:
+        return "chat_completions"
+    return None
 
 
 def _reason(value: object, allowed: frozenset[str], previous: str) -> str:

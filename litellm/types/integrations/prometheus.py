@@ -292,6 +292,8 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_vertex_empty_response_request_shape_total",
     "litellm_vertex_empty_response_tokens",
     "litellm_vertex_unvalidated_empty_stream_total",
+    "litellm_step_upstream_attempts_total",
+    "litellm_fallback_chain_total",
     "litellm_zero_cost_requests_total",
     "litellm_spend_capture_rate",
     # Cache metrics
@@ -616,6 +618,7 @@ class PrometheusMetricLabels:
     ]
 
     litellm_vertex_empty_response_total = (
+        "step",
         "model_group",
         "model_id",
         "endpoint",
@@ -626,11 +629,30 @@ class PrometheusMetricLabels:
         "content_state",
     )
     litellm_vertex_unvalidated_empty_stream_total = (
+        "step",
         "model_group",
         "model_id",
+        "endpoint",
+        "stream",
+        "attempt_phase",
         "finish_reason",
         "block_reason",
         "content_state",
+    )
+    litellm_step_upstream_attempts_total = (
+        "step",
+        "model_group",
+        "model_id",
+        "endpoint",
+        "stream",
+        "attempt_phase",
+    )
+    litellm_fallback_chain_total = (
+        "step",
+        "original_model_group",
+        "endpoint",
+        "stream",
+        "outcome",
     )
     litellm_vertex_empty_response_request_shape_total = (
         "model_group",
@@ -1024,6 +1046,8 @@ class PrometheusMetricLabels:
             "litellm_vertex_empty_response_total",
             "litellm_vertex_empty_response_tokens",
             "litellm_vertex_unvalidated_empty_stream_total",
+            "litellm_step_upstream_attempts_total",
+            "litellm_fallback_chain_total",
         ):
             return default_labels
         custom_labels: Final = []
