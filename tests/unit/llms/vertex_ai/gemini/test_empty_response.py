@@ -253,6 +253,16 @@ async def test_empty_stream_uses_only_its_terminal_outcome(
         "hidden_thoughts_only",
         "MAX_TOKENS",
     )
+    (attempt,) = samples(ATTEMPTS)
+    assert attempt.value == 1
+    assert attempt.labels == {
+        "step": observed.labels["step"],
+        "model_group": observed.labels["model_group"],
+        "model_id": observed.labels["model_id"],
+        "endpoint": observed.labels["endpoint"],
+        "stream": "true",
+        "attempt_phase": observed.labels["attempt_phase"],
+    }
 
 
 @pytest.mark.asyncio
@@ -517,6 +527,12 @@ async def test_proxy_extracts_normalized_step_and_blocks_upstream_forwarding(
     forwarded: Final = {k.lower(): v for k, v in (updated.get("headers") or {}).items()}
     assert "x-llm-step" not in forwarded
     assert forwarded.get("x-trace-keep") == "yes"
+    proxy_headers: Final = {k.lower(): v for k, v in (updated["proxy_server_request"]["headers"] or {}).items()}
+    meta_headers: Final = {k.lower(): v for k, v in (updated[meta_key].get("headers") or {}).items()}
+    assert "x-llm-step" not in proxy_headers
+    assert "x-llm-step" not in meta_headers
+    assert proxy_headers.get("x-trace-keep") == "yes"
+    assert meta_headers.get("x-trace-keep") == "yes"
 
 
 @pytest.mark.asyncio
@@ -871,3 +887,25 @@ async def test_local_param_validation_failure_in_fallback_chain_does_not_count_u
         ): s.value
         for s in samples(FALLBACK_CHAIN)
     } == {("state_update", "a", "chat_completions", "false", "succeeded"): 1.0}
+
+
+@pytest.mark.asyncio
+async def test_streaming_upstream_http_error_counts_as_stream_true() -> None:
+    def fail_500(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": {"message": "upstream stream 500"}})
+
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.acompletion(
+            **request(AsyncHTTPHandler(transport=httpx.MockTransport(fail_500))),
+            messages=[{"role": "user", "content": "test"}],
+            stream=True,
+            metadata={"llm_step": "main_reply"},
+        )
+
+    (attempt,) = samples(ATTEMPTS)
+    assert attempt.value == 1.0
+    assert (attempt.labels["step"], attempt.labels["endpoint"], attempt.labels["stream"]) == (
+        "main_reply",
+        "chat_completions",
+        "true",
+    )

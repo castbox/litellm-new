@@ -2313,7 +2313,11 @@ class PrometheusLogger(CustomLogger):
                 else "unknown",
                 "model_id": deployment if routed and isinstance(deployment, str) and deployment else "unknown",
                 "endpoint": endpoint,
-                "stream": "true" if standard_logging_payload.get("stream") is True else "false",
+                "stream": (
+                    "true"
+                    if (kwargs.get("stream") is True or standard_logging_payload.get("stream") is True)
+                    else "false"
+                ),
                 "attempt_phase": phase,
             }
         )

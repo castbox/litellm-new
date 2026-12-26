@@ -2366,7 +2366,11 @@ async def add_litellm_data_to_request(
     _mcp_credential_headers: Final = upstream_credential_headers(_headers)
     _logging_safe_headers: Final = redact_credential_headers(
         MappingProxyType(
-            {name: value for name, value in _headers.items() if name.lower() not in _mcp_credential_headers}
+            {
+                name: value
+                for name, value in _headers.items()
+                if name.lower() not in _mcp_credential_headers and name.lower() != "x-llm-step"
+            }
         )
     )
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
