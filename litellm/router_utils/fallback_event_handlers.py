@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import TypeAdapter
@@ -1042,6 +1042,23 @@ async def log_failure_fallback_event(original_model_group: str, kwargs: dict, or
             )
         except Exception as e:
             verbose_router_logger.error("Error in log_failure_fallback_event: %s", e)
+
+
+async def log_fallback_chain_event(
+    original_model_group: str,
+    kwargs: Mapping[str, object],
+    outcome: Literal["succeeded", "failed"],
+) -> None:
+    custom_loggers: Final = litellm.logging_callback_manager.get_custom_loggers_for_type(CustomLogger)
+    for _callback_custom_logger in custom_loggers:
+        try:
+            await _callback_custom_logger.log_fallback_chain_event(
+                original_model_group=original_model_group,
+                kwargs=kwargs,
+                outcome=outcome,
+            )
+        except Exception as e:  # noqa: BLE001  # callback failure must not break fallback result
+            verbose_router_logger.error("Error in log_fallback_chain_event: %s", e)
 
 
 def check_non_standard_fallback_format(fallbacks: Sequence[object] | None) -> bool:

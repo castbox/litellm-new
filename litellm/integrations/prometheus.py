@@ -53,6 +53,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
 )
 from litellm.llms.gemini.empty_image_response import IMAGE_ANSWER_ERRORS
+from litellm.llms.vertex_ai.gemini.empty_response import normalize_llm_step, step_endpoint_from_call_type
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.models.user import LiteLLM_UserTable
@@ -63,6 +64,7 @@ from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import EndUserRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
+from litellm.router_utils.fallback_event_handlers import attempt_phase
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.prometheus import *
 from litellm.types.integrations.prometheus import (
@@ -919,6 +921,16 @@ class PrometheusLogger(CustomLogger):
                 "Vertex Gemini Responses streams logged as successes with an empty assembled first choice",
                 labelnames=self.get_labels_for_metric("litellm_vertex_unvalidated_empty_stream_total"),
             )
+            self.litellm_step_upstream_attempts_total = self._counter_factory(
+                "litellm_step_upstream_attempts_total",
+                "Upstream provider attempts attributed by business step",
+                labelnames=self.get_labels_for_metric("litellm_step_upstream_attempts_total"),
+            )
+            self.litellm_fallback_chain_total = self._counter_factory(
+                "litellm_fallback_chain_total",
+                "Completed fallback chains attributed by original business step and model group",
+                labelnames=self.get_labels_for_metric("litellm_fallback_chain_total"),
+            )
             self.litellm_zero_cost_requests_total = self._counter_factory(
                 name="litellm_zero_cost_requests_total",
                 documentation=(
@@ -1585,6 +1597,7 @@ class PrometheusLogger(CustomLogger):
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
 
+        self._record_step_upstream_attempt(standard_logging_payload, kwargs)
         if standard_logging_payload.get("vertex_empty_response") is not None:
             self._record_vertex_empty_response(standard_logging_payload, failed=False)
 
@@ -2257,11 +2270,67 @@ class PrometheusLogger(CustomLogger):
 
     def _log_vertex_event(self, kwargs: Mapping[str, object], *, failed: bool) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
-        if not payload or payload.get("vertex_empty_response") is None:
+        if not payload:
             return
         if isinstance(kwargs, dict) and self._should_skip_metrics_for_invalid_key(kwargs=kwargs):
             return
-        self._record_vertex_empty_response(payload, failed=failed)
+        self._record_step_upstream_attempt(payload, kwargs)
+        if payload.get("vertex_empty_response") is not None:
+            self._record_vertex_empty_response(payload, failed=failed)
+
+    def _step_attempt_labels(
+        self, standard_logging_payload: Mapping[str, object], kwargs: Mapping[str, object]
+    ) -> Mapping[str, str] | None:
+        if standard_logging_payload.get("cache_hit") is True:
+            return None
+        provider: Final = standard_logging_payload.get("custom_llm_provider")
+        if not isinstance(provider, str) or not provider:
+            return None
+        endpoint: Final = step_endpoint_from_call_type(standard_logging_payload.get("call_type"))
+        if endpoint is None:
+            return None
+        litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+        metadata: Final = (
+            as_str_mapping(litellm_params.get("litellm_metadata"))
+            or as_str_mapping(litellm_params.get("metadata"))
+            or {}
+        )
+        phase: Final = attempt_phase(metadata)
+        routed: Final = phase != "unknown"
+        group: Final = standard_logging_payload.get("model_group")
+        deployment: Final = standard_logging_payload.get("model_id")
+        return MappingProxyType(
+            {
+                "step": normalize_llm_step(standard_logging_payload.get("llm_step")),
+                "model_group": _bounded_requested_model_label(group, router_originated=True)
+                if routed and group
+                else "unknown",
+                "model_id": deployment if routed and isinstance(deployment, str) and deployment else "unknown",
+                "endpoint": endpoint,
+                "stream": "true" if standard_logging_payload.get("stream") is True else "false",
+                "attempt_phase": phase,
+            }
+        )
+
+    def _record_step_upstream_attempt(
+        self, standard_logging_payload: Mapping[str, object], kwargs: Mapping[str, object]
+    ) -> None:
+        from prometheus_client import Counter
+
+        if isinstance(self.litellm_step_upstream_attempts_total, NoOpMetric):
+            return
+        labels: Final = self._step_attempt_labels(standard_logging_payload, kwargs)
+        if labels is None:
+            return
+        supported: Final = self.get_labels_for_metric("litellm_step_upstream_attempts_total")
+        filtered: Final = {key: labels[key] for key in supported if key in labels}
+        counter: Final = (
+            self.litellm_step_upstream_attempts_total.labels(**filtered)
+            if filtered or isinstance(self.litellm_step_upstream_attempts_total, _LabeledMetric)
+            else self.litellm_step_upstream_attempts_total
+        )
+        if isinstance(counter, Counter):
+            counter.inc()
 
     def _record_vertex_empty_response(self, standard_logging_payload: Mapping[str, object], *, failed: bool) -> None:
         from prometheus_client import Counter, Histogram
@@ -2272,6 +2341,7 @@ class PrometheusLogger(CustomLogger):
         routed: Final = finding["attempt_phase"] != "unknown"
         values: Final = MappingProxyType(
             {
+                "step": normalize_llm_step(standard_logging_payload.get("llm_step")),
                 "model_group": _bounded_requested_model_label(group, router_originated=True)
                 if routed and group
                 else "unknown",
@@ -2775,8 +2845,10 @@ class PrometheusLogger(CustomLogger):
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
 
-        if standard_logging_payload and standard_logging_payload.get("vertex_empty_response") is not None:
-            self._record_vertex_empty_response(standard_logging_payload, failed=True)
+        if standard_logging_payload:
+            self._record_step_upstream_attempt(standard_logging_payload, kwargs)
+            if standard_logging_payload.get("vertex_empty_response") is not None:
+                self._record_vertex_empty_response(standard_logging_payload, failed=True)
             if kwargs.get("log_event_type") == "failed_attempt":
                 return
 
@@ -3984,6 +4056,46 @@ class PrometheusLogger(CustomLogger):
             enum_values,
             label_context=PrometheusLabelFactoryContext(enum_values),
         )
+
+    async def log_fallback_chain_event(
+        self,
+        original_model_group: str,
+        kwargs: Mapping[str, object],
+        outcome: Literal["succeeded", "failed"],
+    ) -> None:
+        from prometheus_client import Counter
+
+        if isinstance(self.litellm_fallback_chain_total, NoOpMetric):
+            return
+        fn_name: Final = getattr(
+            kwargs.get("original_generic_function") or kwargs.get("original_function"),
+            "__name__",
+            None,
+        )
+        logging_obj: Final = kwargs.get("litellm_logging_obj")
+        endpoint: Final = step_endpoint_from_call_type(fn_name) or step_endpoint_from_call_type(
+            getattr(logging_obj, "call_type", None)
+        )
+        if endpoint is None:
+            return
+        metadata_key: Final = get_metadata_variable_name_from_kwargs(kwargs)
+        metadata: Final = as_str_mapping(kwargs.get(metadata_key)) or {}
+        labels: Final = {
+            "step": normalize_llm_step(metadata.get("llm_step")),
+            "original_model_group": _bounded_requested_model_label(original_model_group, router_originated=True),
+            "endpoint": endpoint,
+            "stream": "true" if kwargs.get("stream") is True else "false",
+            "outcome": outcome,
+        }
+        supported: Final = self.get_labels_for_metric("litellm_fallback_chain_total")
+        filtered: Final = {key: labels[key] for key in supported if key in labels}
+        counter: Final = (
+            self.litellm_fallback_chain_total.labels(**filtered)
+            if filtered or isinstance(self.litellm_fallback_chain_total, _LabeledMetric)
+            else self.litellm_fallback_chain_total
+        )
+        if isinstance(counter, Counter):
+            counter.inc()
 
     def set_litellm_deployment_state(
         self,

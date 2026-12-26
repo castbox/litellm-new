@@ -808,6 +808,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.call_type = call_type
         self.vertex_response: VertexResponseSummary | None = None
         self.vertex_empty_response: VertexEmptyResponseDiagnostic | None = None
+        self._last_async_failure_exception: Exception | None = None
         self.relays_llm_passthrough: Final = call_type in (
             CallTypes.llm_passthrough_route.value,
             CallTypes.allm_passthrough_route.value,
@@ -2798,14 +2799,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return
 
         try:
-            if (
-                self.stream
-                and self.vertex_empty_response is not None
-                and isinstance(exception, litellm.APIResponseValidationError)
-            ):
-                await self.async_failure_handler(exception, traceback_exception, provider_attempt=True)
-            else:
-                await self.async_failure_handler(exception, traceback_exception)
+            await self.async_failure_handler(exception, traceback_exception, provider_attempt=bool(self.stream))
         finally:
             if self._should_run_sync_failure_callbacks_for_async_calls():
                 executor.submit(self.failure_handler, exception, traceback_exception)
@@ -4773,9 +4767,8 @@ class Logging(LiteLLMLoggingBaseClass):
             self._restore_correlation_context()
 
     def _failed_attempt_details(self, exception: Exception) -> Mapping[str, object] | None:
-        if self.vertex_empty_response is None:
-            return None
         from litellm.litellm_core_utils.core_helpers import as_str_mapping
+        from litellm.llms.vertex_ai.gemini.empty_response import normalize_llm_step
 
         previous: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
         if previous is None:
@@ -4790,6 +4783,7 @@ class Logging(LiteLLMLoggingBaseClass):
             **previous,
             "model_group": group if isinstance(group, str) else "",
             "model_id": deployment if isinstance(deployment, str) else "",
+            "llm_step": normalize_llm_step(metadata.get("llm_step")),
             "vertex_empty_response": self.vertex_empty_response,
         }
         return {
@@ -4815,8 +4809,9 @@ class Logging(LiteLLMLoggingBaseClass):
             await self.invalidate_baseline_cache_estimate("failed_request")
         await self.special_failure_handlers(exception=exception)
         attempt_only: Final = not self.should_run_logging(event_type="async_failure")
-        if attempt_only and not provider_attempt:
+        if attempt_only and (not provider_attempt or self._last_async_failure_exception is exception):
             return
+        self._last_async_failure_exception = exception
         if not attempt_only:
             start_time, end_time = self._failure_handler_helper_fn(
                 exception=exception,
@@ -7799,6 +7794,8 @@ def get_standard_logging_object_payload(
             )
         )
 
+        from litellm.llms.vertex_ai.gemini.empty_response import normalize_llm_step
+
         payload: Final[StandardLoggingPayload] = StandardLoggingPayload(
             **(
                 classifier_audit_fields(
@@ -7892,6 +7889,7 @@ def get_standard_logging_object_payload(
             error_str=error_str,
             error_information=error_information,
             response_cost_failure_debug_info=kwargs.get("response_cost_failure_debug_information"),
+            llm_step=normalize_llm_step(metadata.get("llm_step")),
             vertex_empty_response=logging_obj.vertex_empty_response,
             zero_cost_diagnostic=kwargs.get("zero_cost_diagnostic"),
             guardrail_information=metadata.get("standard_logging_guardrail_information", None),

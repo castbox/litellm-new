@@ -21,6 +21,8 @@ CORE: Final = "litellm_vertex_empty_response_total"
 SHAPE: Final = "litellm_vertex_empty_response_request_shape_total"
 TOKENS: Final = "litellm_vertex_empty_response_tokens"
 SKIPPED: Final = "litellm_vertex_unvalidated_empty_stream_total"
+ATTEMPTS: Final = "litellm_step_upstream_attempts_total"
+FALLBACK_CHAIN: Final = "litellm_fallback_chain_total"
 USAGE: Final = {"promptTokenCount": 3, "candidatesTokenCount": 0, "totalTokenCount": 3}
 SCHEMA: Final = {
     "type": "json_schema",
@@ -128,6 +130,7 @@ async def test_raw_reason_survives_empty_validation(
     (event,) = samples(CORE)
     assert event.value == 1
     assert event.labels == {
+        "step": "unknown",
         "model_group": "unknown",
         "model_id": "unknown",
         "attempt_phase": "unknown",
@@ -458,4 +461,319 @@ async def test_invalid_key_guard_skips_empty_response_metrics() -> None:
     logger.log_failure_event(kwargs, None, None, None)
     await logger.async_log_success_event(kwargs, None, None, None)
     logger.log_success_event(kwargs, None, None, None)
-    assert samples(CORE) == samples(SHAPE) == samples(SKIPPED) == ()
+    assert samples(CORE) == samples(SHAPE) == samples(SKIPPED) == samples(ATTEMPTS) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize(
+    ("headers", "expected_step"),
+    [
+        ({"X-LLM-Step": "main_reply"}, "main_reply"),
+        ({"x-llm-step": "smart_reply"}, "smart_reply"),
+        ({"X-LLM-STEP": "state_update"}, "state_update"),
+        ({"X-LLM-Step": "memory_summary"}, "memory_summary"),
+        ({"X-LLM-Step": "tts_annotation"}, "tts_annotation"),
+        ({}, "unknown"),
+        ({"X-LLM-Step": "   "}, "unknown"),
+        ([(b"x-llm-step", b"main_reply"), (b"x-llm-step", b"state_update")], "unknown"),
+        ({"X-LLM-Step": "main_reply,state_update"}, "unknown"),
+        ({"X-LLM-Step": "private_secret_step"}, "unknown"),
+    ],
+)
+async def test_proxy_extracts_normalized_step_and_blocks_upstream_forwarding(
+    path: str, headers: Mapping[str, str] | list[tuple[bytes, bytes]], expected_step: str
+) -> None:
+    from fastapi import Request
+    from starlette.datastructures import Headers
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    req: Final = Mock(spec=Request)
+    req.url = Mock()
+    req.url.path = path
+    req.url.__str__ = Mock(return_value=f"http://localhost:4000{path}")
+    req.method = "POST"
+    req.query_params = {}
+    req.headers = (
+        Headers(raw=[*headers, (b"x-trace-keep", b"yes")])
+        if isinstance(headers, list)
+        else Headers({**headers, "X-Trace-Keep": "yes"})
+    )
+    req.client = Mock(host="127.0.0.1")
+    req.state = Mock(litellm_received_at=None, parent_otel_span=None)
+
+    meta_key: Final = "litellm_metadata" if path == "/v1/responses" else "metadata"
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": MODEL, meta_key: {"llm_step": "main_reply"}},
+        request=req,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="u1"),
+        proxy_config=Mock(),
+        general_settings={"forward_client_headers_to_llm_api": True},
+        version="test",
+    )
+    assert updated[meta_key]["llm_step"] == expected_step
+    forwarded: Final = {k.lower(): v for k, v in (updated.get("headers") or {}).items()}
+    assert "x-llm-step" not in forwarded
+    assert forwarded.get("x-trace-keep") == "yes"
+
+
+@pytest.mark.asyncio
+async def test_normal_requests_increment_only_step_attempts_without_forwarding_step() -> None:
+    seen_headers: Final[list[dict[str, str]]] = []
+
+    def reply(req: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in req.headers.items()})
+        if "streamGenerateContent" in req.url.path:
+            chunks: Final = (
+                {"candidates": [{"content": {"role": "model", "parts": [{"text": "hi "}]}}]},
+                candidate("STOP", {"text": "there"}),
+            )
+            return httpx.Response(
+                200,
+                text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("STOP", {"text": '{"ok":true}'})})
+
+    provider: Final = AsyncHTTPHandler(transport=httpx.MockTransport(reply))
+    resp: Final = await litellm.aresponses(
+        **request(provider),
+        input="test",
+        litellm_metadata={"llm_step": "state_update"},
+    )
+    assert resp.output[0].content[0].text == '{"ok":true}'
+
+    stream: Final = await litellm.acompletion(
+        **request(provider),
+        messages=[{"role": "user", "content": "test"}],
+        stream=True,
+        metadata={"llm_step": "main_reply"},
+    )
+    parts: Final = [chunk async for chunk in stream]
+    assert "".join(c.choices[0].delta.content or "" for c in parts if c.choices) == "hi there"
+    await stream.logging_obj.stream_success_logged()
+
+    assert all("x-llm-step" not in h for h in seen_headers)
+    assert samples(CORE) == samples(SKIPPED) == samples(FALLBACK_CHAIN) == ()
+    assert {(s.labels["step"], s.labels["endpoint"], s.labels["stream"]): s.value for s in samples(ATTEMPTS)} == {
+        ("state_update", "responses", "false"): 1.0,
+        ("main_reply", "chat_completions", "true"): 1.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_safety_and_unvalidated_empty_stream_align_with_step_attempts() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "g",
+                "model_info": {"id": "dep-g"},
+                "litellm_params": {
+                    "model": MODEL,
+                    "vertex_project": "unit",
+                    "vertex_location": "global",
+                    "api_base": "http://127.0.0.1:1/g",
+                },
+            }
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    try:
+        prohibited: Final = {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}
+        with pytest.raises(litellm.APIResponseValidationError):
+            await router.acompletion(
+                model="g",
+                messages=[{"role": "user", "content": "test"}],
+                client=client(prohibited),
+                metadata={"llm_step": "state_update"},
+            )
+    finally:
+        router.discard()
+
+    empty_stream_resp: Final = await litellm.aresponses(
+        **request(client({"usageMetadata": {"thoughtsTokenCount": 5}}, candidate("MAX_TOKENS"))),
+        input="test",
+        stream=True,
+        litellm_metadata={"llm_step": "main_reply"},
+    )
+    _ = [event async for event in empty_stream_resp]
+    await empty_stream_resp.litellm_logging_obj.stream_success_logged()
+
+    (core_sample,) = samples(CORE)
+    (skipped_sample,) = samples(SKIPPED)
+    attempt_by_key: Final = {
+        (
+            s.labels["step"],
+            s.labels["model_group"],
+            s.labels["model_id"],
+            s.labels["endpoint"],
+            s.labels["stream"],
+            s.labels["attempt_phase"],
+        ): s.value
+        for s in samples(ATTEMPTS)
+    }
+    core_key: Final = (
+        core_sample.labels["step"],
+        core_sample.labels["model_group"],
+        core_sample.labels["model_id"],
+        core_sample.labels["endpoint"],
+        core_sample.labels["stream"],
+        core_sample.labels["attempt_phase"],
+    )
+    skipped_key: Final = (
+        skipped_sample.labels["step"],
+        skipped_sample.labels["model_group"],
+        skipped_sample.labels["model_id"],
+        skipped_sample.labels["endpoint"],
+        skipped_sample.labels["stream"],
+        skipped_sample.labels["attempt_phase"],
+    )
+    assert core_key == ("state_update", "g", "dep-g", "chat_completions", "false", "initial")
+    assert (core_sample.labels["block_reason"], core_sample.labels["content_state"]) == (
+        "PROHIBITED_CONTENT",
+        "no_candidates",
+    )
+    assert skipped_key == ("main_reply", "unknown", "unknown", "responses", "true", "unknown")
+    assert attempt_by_key == {core_key: 1.0, skipped_key: 1.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["recovered_after_empty", "multihop_recovered", "multihop_failed", "retry_only", "disable_fallbacks"],
+)
+async def test_router_retry_and_fallback_chain_attribution(scenario: str, request: pytest.FixtureRequest) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "model_info": {"id": f"id-{name}"},
+                "litellm_params": {
+                    "model": MODEL,
+                    "vertex_project": "unit",
+                    "vertex_location": "global",
+                    "api_base": f"http://127.0.0.1:1/{name}",
+                },
+            }
+            for name in ("a", "b", "c")
+        ],
+        num_retries=1 if scenario == "retry_only" else 0,
+        disable_cooldowns=True,
+        fallbacks=[] if scenario == "retry_only" else [{"a": ["b", "c"]}],
+    )
+    request.addfinalizer(router.discard)
+
+    calls: Final[list[str]] = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if scenario == "recovered_after_empty":
+            if "/b:" in req.url.path:
+                return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("STOP", {"text": "ok"})})
+            return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("SAFETY")})
+        if scenario == "multihop_recovered":
+            if "/c:" in req.url.path:
+                return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("STOP", {"text": "ok"})})
+            return httpx.Response(500, json={"error": {"message": "upstream 500"}})
+        if scenario == "multihop_failed":
+            if "/b:" in req.url.path:
+                return httpx.Response(500, json={"error": {"message": "upstream 500"}})
+            return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("SAFETY")})
+        if scenario == "retry_only":
+            if len(calls) == 1:
+                return httpx.Response(500, json={"error": {"message": "transient 500"}})
+            return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("STOP", {"text": "ok"})})
+        return httpx.Response(200, json={"usageMetadata": USAGE, **candidate("SAFETY")})
+
+    messages: Final = [{"role": "user", "content": "test"}]
+    logging_obj: Final = Logging(
+        model="a",
+        messages=messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(datetime.timezone.utc),
+        litellm_call_id=f"call-{scenario}",
+        function_id=f"fn-{scenario}",
+    )
+    call_coro: Final = router.acompletion(
+        model="a",
+        messages=messages,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
+        litellm_logging_obj=logging_obj,
+        metadata={"llm_step": "state_update"},
+        disable_fallbacks=(scenario == "disable_fallbacks"),
+    )
+    if scenario in ("recovered_after_empty", "multihop_recovered", "retry_only"):
+        res: Final = await call_coro
+        assert res.choices[0].message.content == "ok"
+        await asyncio.sleep(0.05)
+    else:
+        with pytest.raises(litellm.APIResponseValidationError):
+            await call_coro
+
+    attempt_map: Final = {
+        (s.labels["step"], s.labels["model_group"], s.labels["attempt_phase"]): s.value for s in samples(ATTEMPTS)
+    }
+    chain_map: Final = {
+        (
+            s.labels["step"],
+            s.labels["original_model_group"],
+            s.labels["endpoint"],
+            s.labels["stream"],
+            s.labels["outcome"],
+        ): s.value
+        for s in samples(FALLBACK_CHAIN)
+    }
+
+    if scenario == "recovered_after_empty":
+        assert attempt_map == {("state_update", "a", "initial"): 1.0, ("state_update", "b", "fallback"): 1.0}
+        assert chain_map == {("state_update", "a", "chat_completions", "false", "succeeded"): 1.0}
+        assert len(samples(CORE)) == 1
+    elif scenario == "multihop_recovered":
+        assert attempt_map == {
+            ("state_update", "a", "initial"): 1.0,
+            ("state_update", "b", "fallback"): 1.0,
+            ("state_update", "c", "fallback"): 1.0,
+        }
+        assert chain_map == {("state_update", "a", "chat_completions", "false", "succeeded"): 1.0}
+    elif scenario == "multihop_failed":
+        assert attempt_map == {
+            ("state_update", "a", "initial"): 1.0,
+            ("state_update", "b", "fallback"): 1.0,
+            ("state_update", "c", "fallback"): 1.0,
+        }
+        assert chain_map == {("state_update", "a", "chat_completions", "false", "failed"): 1.0}
+        assert len(samples(CORE)) == 2
+    elif scenario == "retry_only":
+        assert attempt_map == {("state_update", "a", "initial"): 1.0, ("state_update", "a", "retry"): 1.0}
+        assert chain_map == {}
+    else:
+        assert attempt_map == {("state_update", "a", "initial"): 1.0}
+        assert chain_map == {}
+
+
+@pytest.mark.asyncio
+async def test_pre_call_failure_and_non_target_endpoint_skip_step_attempts() -> None:
+    logger: Final = litellm._async_failure_callback[0]
+    pre_call_kwargs: Final = {
+        "standard_logging_object": {
+            "call_type": "acompletion",
+            "custom_llm_provider": "",
+            "llm_step": "main_reply",
+            "stream": False,
+        }
+    }
+    embedding_kwargs: Final = {
+        "standard_logging_object": {
+            "call_type": "aembedding",
+            "custom_llm_provider": "vertex_ai",
+            "llm_step": "main_reply",
+            "stream": False,
+        }
+    }
+    logger.log_failure_event(pre_call_kwargs, None, None, None)
+    logger.log_success_event(embedding_kwargs, None, None, None)
+    assert samples(ATTEMPTS) == samples(FALLBACK_CHAIN) == ()

@@ -4,7 +4,7 @@ import re
 import traceback
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -374,6 +374,11 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         pass
 
     async def log_failure_fallback_event(self, original_model_group: str, kwargs: dict, original_exception: Exception):
+        pass
+
+    async def log_fallback_chain_event(
+        self, original_model_group: str, kwargs: Mapping[str, object], outcome: Literal["succeeded", "failed"]
+    ) -> None:
         pass
 
     #### ADAPTERS #### Allow calling 100+ LLMs in custom format - https://github.com/BerriAI/litellm/pulls

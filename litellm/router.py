@@ -268,6 +268,7 @@ from litellm.router_utils.fallback_event_handlers import (
     get_pre_routing_selection,
     has_unattempted_fallback_target,
     is_bad_request_without_fallback,
+    log_fallback_chain_event,
     mid_stream_fallback_hop_kwargs,
     mid_stream_fallback_snapshot_kwargs,
     mid_stream_retry_kwargs,
@@ -8288,19 +8289,65 @@ class Router:
         """
         Common utilities for async_function_with_fallbacks
         """
+        original_model_group: Final[str | None] = kwargs.get("model")
+        fallback_walk: Final = attempted_fallback_targets_from(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # keep legacy kwargs untyped
+        hop_depth: Final = kwargs.get("fallback_depth")
+        nested_fallback_hop: Final = isinstance(hop_depth, int) and hop_depth > 0
+        try:
+            response: Final = await self._run_fallbacks_common_utils(
+                e=e,
+                disable_fallbacks=disable_fallbacks,
+                fallbacks=fallbacks,
+                context_window_fallbacks=context_window_fallbacks,
+                content_policy_fallbacks=content_policy_fallbacks,
+                model_group=model_group,
+                args=args,
+                kwargs=kwargs,
+                fallback_walk=fallback_walk,
+                nested_fallback_hop=nested_fallback_hop,
+                include_fallback_errors=include_fallback_errors,
+            )
+        except Exception:
+            if not nested_fallback_hop and original_model_group is not None and len(fallback_walk.keys) > 1:
+                await log_fallback_chain_event(
+                    original_model_group=original_model_group,
+                    kwargs=kwargs,
+                    outcome="failed",
+                )
+            raise
+        if not nested_fallback_hop and original_model_group is not None and len(fallback_walk.keys) > 1:
+            await log_fallback_chain_event(
+                original_model_group=original_model_group,
+                kwargs=kwargs,
+                outcome="succeeded",
+            )
+        return response
+
+    async def _run_fallbacks_common_utils(
+        self,
+        *,
+        e: Exception,
+        disable_fallbacks: bool | None,
+        fallbacks: Sequence[Any] | None,
+        context_window_fallbacks: Sequence[Any] | None,
+        content_policy_fallbacks: Sequence[Any] | None,
+        model_group: str | None,
+        args: tuple,
+        kwargs: Mapping[str, Any],
+        fallback_walk: AttemptedFallbackTargets,
+        nested_fallback_hop: bool,
+        include_fallback_errors: bool = False,
+    ) -> object:
         if verbose_router_logger.isEnabledFor(logging.DEBUG):
             verbose_router_logger.debug("Traceback%s", redact_string(traceback.format_exc()))
         original_exception: Final = e
         fallback_model_group = None
         original_model_group: Final[str | None] = kwargs.get("model")
-        fallback_walk: Final = attempted_fallback_targets_from(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # keep legacy kwargs untyped
         # A pre-routing hook (complexity / auto / adaptive / quality routers) picks a tier
         # behind the router name, and fallbacks are configured per tier, not per router.
         lookup_groups: Final[tuple[str, ...]] = fallback_lookup_groups(kwargs, model_group)
         fallback_failure_exception_str = ""
         no_fallback_group_explained = False
-        hop_depth: Final = kwargs.get("fallback_depth")
-        nested_fallback_hop: Final = isinstance(hop_depth, int) and hop_depth > 0
 
         unsupported_params_without_fallback: Final = is_bad_request_without_fallback(
             e, self.fallback_on_unsupported_params

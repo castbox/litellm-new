@@ -1509,10 +1509,12 @@ class LiteLLMProxyRequestSetup:
         """
         forwarded_headers: Final = {}
         for header, value in headers.items():
+            lower_header: Final = header.lower()
             if (
-                header.lower().startswith("x-")
-                and not header.lower().startswith("x-stainless")
-                or header.lower().startswith("anthropic-beta")
+                lower_header.startswith("x-")
+                and not lower_header.startswith("x-stainless")
+                and lower_header != "x-llm-step"
+                or lower_header.startswith("anthropic-beta")
             ):  # causes openai sdk to fail
                 forwarded_headers[header] = value
 
@@ -2522,9 +2524,17 @@ async def add_litellm_data_to_request(
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
             for _k in [
-                k for k in _user_meta if k.startswith("user_api_key_") or k in _UNTRUSTED_METADATA_CONTROL_FIELDS
+                k
+                for k in _user_meta
+                if k.startswith("user_api_key_") or k in _UNTRUSTED_METADATA_CONTROL_FIELDS or k == "llm_step"
             ]:
                 _user_meta.pop(_k, None)
+
+    from litellm.llms.vertex_ai.gemini.empty_response import extract_llm_step_from_headers
+
+    _step_metadata: Final = data.get(_metadata_variable_name)
+    if isinstance(_step_metadata, dict):
+        _step_metadata["llm_step"] = extract_llm_step_from_headers(request.headers)
 
     # Strip pricing overrides AFTER the litellm_metadata string-to-dict parse
     # above, for the same reason as the user_api_key_* strip — JSON-string
