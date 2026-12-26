@@ -119,6 +119,7 @@ from ..common_utils import (
 )
 from ..request_labels import vertex_request_label_fields, without_caller_labels_header
 from ..vertex_llm_base import VertexBase
+from .empty_response import VertexResponseSummary, request_summary, summarize
 from .grounding_requests import calculate_grounding_requests, search_tool_call_queries, web_search_queries
 from .long_decode import (
     HOP_FAILURES,
@@ -158,6 +159,7 @@ from .streamed_function_call_args import (
 )
 from .transformation import (
     async_transform_request_body,
+    candidate_emits_choice,
     gemini_convert_messages_with_history,
     sync_transform_request_body,
 )
@@ -2821,7 +2823,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         citation_metadata: Final[list] = []
 
         for idx, candidate in enumerate(_candidates):
-            if "content" not in candidate and "finishReason" not in candidate:
+            if not candidate_emits_choice(candidate):
                 continue
 
             image_response: list[ImageURLListItem] | None = None
@@ -3070,8 +3072,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             original_response=raw_response.text,
             additional_args={"complete_input_dict": request_data},
         )
+        body: Final = parse_body(raw_response)
+        if getattr(logging_obj, "custom_llm_provider", None) in ("vertex_ai", "vertex_ai_beta"):
+            logging_obj.record_vertex_response(summarize(request_summary(request_data), body))
         return self._transform_google_generate_content_to_openai_model_response(
-            completion_response=parse_body(raw_response),
+            completion_response=body,
             model_response=model_response,
             model=model,
             logging_obj=logging_obj,
@@ -3899,6 +3904,8 @@ def _transform_long_decode_hops(
     messages: Sequence[AllMessageValues],
 ) -> ModelResponse:
     body: Final = merge_hops(hops)
+    if getattr(logging_obj, "custom_llm_provider", None) in ("vertex_ai", "vertex_ai_beta"):
+        logging_obj.record_vertex_response(summarize(request_summary(request_body), body))
     logging_obj.post_call(
         input=messages,
         api_key="",
@@ -4066,6 +4073,12 @@ class ModelResponseIterator:
         self.has_seen_tool_calls: bool = False
         self._open_function_calls: Mapping[int, OpenCall] = MappingProxyType({})
         self._resume = resume
+        self._vertex_summary: VertexResponseSummary | None = None
+        if getattr(logging_obj, "custom_llm_provider", None) in ("vertex_ai", "vertex_ai_beta"):
+            self._vertex_summary = (
+                request_summary(resume.request_body, stream=True) if resume else VertexResponseSummary(stream=True)
+            )
+            logging_obj.record_vertex_response(self._vertex_summary)
         self._output_cap = continuation_cap_of(resume.request_body) if resume is not None else None
         self._keeps_requested_audio_format: Final = returns_provider_audio or (
             resume is not None and requests_audio_mime_type(resume.request_body)
@@ -4280,6 +4293,9 @@ class ModelResponseIterator:
             processed_chunk: Final = self._with_answer_offset(
                 self._with_usage_offset(GenerateContentResponseBody(**chunk))
             )
+            if self._vertex_summary is not None:
+                self._vertex_summary = summarize(self._vertex_summary, processed_chunk)
+                self.logging_obj.record_vertex_response(self._vertex_summary)
             self._first_response_id = self._first_response_id or processed_chunk.get("responseId")
             response_id: Final = self._first_response_id
             served: Final = _served_model_name(processed_chunk.get("modelVersion"))

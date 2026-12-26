@@ -6644,6 +6644,19 @@
       ],
       "title": "litellm_lens_export_rows_written and litellm_lens_export_rows_dropped rate",
       "type": "timeseries"
+    },
+    {
+      "id": 117,
+      "title": "Vertex Gemini empty responses and token observations per second",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 456},
+      "targets": [
+        {"refId": "A", "expr": "sum by (finish_reason) (rate(litellm_vertex_empty_response_total[$__rate_interval]))", "legendFormat": "Failures {{finish_reason}}"},
+        {"refId": "B", "expr": "sum by (output_format) (rate(litellm_vertex_empty_response_request_shape_total[$__rate_interval]))", "legendFormat": "Failures {{output_format}}"},
+        {"refId": "C", "expr": "sum by (token_type) (rate(litellm_vertex_empty_response_tokens_count[$__rate_interval]))", "legendFormat": "Observations {{token_type}}"},
+        {"refId": "D", "expr": "sum(rate(litellm_vertex_unvalidated_empty_stream_total[$__rate_interval]))", "legendFormat": "Unvalidated streams"}
+      ]
     }
   ],
   "preload": false,

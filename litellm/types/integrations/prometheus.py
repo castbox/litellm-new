@@ -288,6 +288,10 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_guardrail_latency_seconds",
     "litellm_guardrail_errors_total",
     "litellm_guardrail_requests_total",
+    "litellm_vertex_empty_response_total",
+    "litellm_vertex_empty_response_request_shape_total",
+    "litellm_vertex_empty_response_tokens",
+    "litellm_vertex_unvalidated_empty_stream_total",
     "litellm_zero_cost_requests_total",
     "litellm_spend_capture_rate",
     # Cache metrics
@@ -610,6 +614,34 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.API_PROVIDER.value,
         UserAPIKeyLabelNames.SERVICE_TIER.value,
     ]
+
+    litellm_vertex_empty_response_total = (
+        "model_group",
+        "model_id",
+        "endpoint",
+        "stream",
+        "attempt_phase",
+        "finish_reason",
+        "block_reason",
+        "content_state",
+    )
+    litellm_vertex_unvalidated_empty_stream_total = (
+        "model_group",
+        "model_id",
+        "finish_reason",
+        "block_reason",
+        "content_state",
+    )
+    litellm_vertex_empty_response_request_shape_total = (
+        "model_group",
+        "model_id",
+        "endpoint",
+        "stream",
+        "output_format",
+        "reasoning_effort",
+        "max_output_tokens_bucket",
+    )
+    litellm_vertex_empty_response_tokens = ("model_group", "token_type")
 
     litellm_zero_cost_requests_total = (
         UserAPIKeyLabelNames.REQUESTED_MODEL.value,
@@ -988,6 +1020,12 @@ class PrometheusMetricLabels:
             metric_name=label_name,
             labels=getattr(PrometheusMetricLabels, label_name),
         )
+        if label_name in (
+            "litellm_vertex_empty_response_total",
+            "litellm_vertex_empty_response_tokens",
+            "litellm_vertex_unvalidated_empty_stream_total",
+        ):
+            return default_labels
         custom_labels: Final = []
 
         # Add custom metadata labels
@@ -996,6 +1034,9 @@ class PrometheusMetricLabels:
             for label in map(sanitize_prometheus_label_name, litellm.custom_prometheus_metadata_labels)
             if label not in default_labels
         )
+
+        if label_name == "litellm_vertex_empty_response_request_shape_total":
+            return [*default_labels, *custom_labels]
 
         # Add custom tags labels
         custom_labels.extend([sanitize_prometheus_label_name(f"tag_{tag}") for tag in litellm.custom_prometheus_tags])

@@ -1797,6 +1797,7 @@ def post_call_processing(
     optional_params: dict | None,
     original_function,
     rules_obj,
+    on_empty: Callable[[], None] | None = None,
 ):
     try:
         if original_response is None:
@@ -1818,6 +1819,7 @@ def post_call_processing(
 
                         validate_first_chat_completion_response(
                             model_response=original_response,
+                            on_empty=on_empty,
                             model=model,
                             llm_provider=getattr(original_response, "_hidden_params", {}).get(
                                 "custom_llm_provider", ""
@@ -2106,7 +2108,10 @@ def client(original_function):
                 return result
 
             ### POST-CALL RULES ###
+            from litellm.litellm_core_utils.litellm_logging import Logging
+
             post_call_processing(
+                on_empty=logging_obj.record_empty_response if isinstance(logging_obj, Logging) else None,
                 original_response=result,
                 model=model or None,
                 optional_params=kwargs,
@@ -2392,7 +2397,10 @@ def client(original_function):
             elif call_type in (CallTypes.arealtime.value, CallTypes.aresponses_websocket.value):
                 return result
             ### POST-CALL RULES ###
+            from litellm.litellm_core_utils.litellm_logging import Logging
+
             post_call_processing(
+                on_empty=logging_obj.record_empty_response if isinstance(logging_obj, Logging) else None,
                 original_response=result,
                 model=model,
                 optional_params=call_kwargs,
@@ -2469,7 +2477,9 @@ def client(original_function):
                 except Exception as e:
                     raise e
                 try:
-                    await logging_obj.async_failure_handler(e, traceback_exception, start_time, end_time)
+                    await logging_obj.async_failure_handler(
+                        e, traceback_exception, start_time, end_time, provider_attempt=isinstance(result, ModelResponse)
+                    )
                 except Exception as e:
                     raise e
 

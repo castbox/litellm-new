@@ -46,8 +46,8 @@ from litellm.types.utils import (
     ModelResponseStream,
     PromptTokensDetailsWrapper,
     StreamingChoices,
-    UnreportedUsage,
     TextCompletionResponse,
+    UnreportedUsage,
     Usage,
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -2067,6 +2067,7 @@ class CustomStreamWrapper:
             self._hidden_params["response_cost"] = await asyncify(self.logging_obj.response_cost_calculator)(
                 result=complete_streaming_response
             )
+
     def _should_validate_complete_streaming_response(self) -> bool:
         call_type = getattr(self.logging_obj, "call_type", None)
         if call_type is None:
@@ -2092,6 +2093,7 @@ class CustomStreamWrapper:
             return
         validate_first_chat_completion_response(
             model_response=complete_streaming_response,
+            on_empty=self.logging_obj.record_empty_response,
             model=_provider_response_model(self),
             llm_provider=self.custom_llm_provider,
         )

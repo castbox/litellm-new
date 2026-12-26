@@ -3454,6 +3454,27 @@ class StandardLoggingModelCostFailureDebugInformation(TypedDict, total=False):
 ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error"]
 
 
+class VertexEmptyResponseDiagnostic(TypedDict):
+    stream: ReadOnly[bool]
+    endpoint: ReadOnly[str]
+    attempt_phase: ReadOnly[str]
+    finish_reason: ReadOnly[str]
+    block_reason: ReadOnly[str]
+    content_state: ReadOnly[str]
+    output_format: ReadOnly[str]
+    reasoning_effort: ReadOnly[str]
+    max_output_tokens: ReadOnly[int | None]
+    prompt: ReadOnly[int | None]
+    output: ReadOnly[int | None]
+    thinking: ReadOnly[int | None]
+    total: ReadOnly[int | None]
+    has_parts: ReadOnly[bool]
+    has_text: ReadOnly[bool]
+    has_thought: ReadOnly[bool]
+    has_tool: ReadOnly[bool]
+    has_other: ReadOnly[bool]
+
+
 class StandardLoggingZeroCostDiagnostic(TypedDict):
     reason: ReadOnly[ZeroCostReason]
     pricing_model: ReadOnly[str]
@@ -3819,6 +3840,7 @@ class StandardLoggingPayload(ClassifierAudit):
     autorouter_savings_estimate: ReadOnly[Mapping[str, JsonValue] | None]
     autorouter_baseline_observation: ReadOnly[str | None]
     response_cost_failure_debug_info: StandardLoggingModelCostFailureDebugInformation | None
+    vertex_empty_response: NotRequired[ReadOnly[VertexEmptyResponseDiagnostic | None]]
     zero_cost_diagnostic: NotRequired[ReadOnly[StandardLoggingZeroCostDiagnostic | None]]
     status: StandardLoggingPayloadStatus
     status_fields: StandardLoggingPayloadStatusFields

@@ -544,6 +544,18 @@ def _request_metadata_bucket(kwargs: Mapping[str, object]) -> Mapping[str, objec
     return bucket if isinstance(bucket, Mapping) else None
 
 
+def attempt_phase(metadata: Mapping[str, object]) -> str:
+    retries: Final = metadata.get("attempted_retries")
+    depth: Final = metadata.get("attempted_fallbacks")
+    if not metadata.get("model_group") or type(retries) is not int or retries < 0:
+        return "unknown"
+    if retries > 0:
+        return "retry"
+    if type(depth) is int and depth > 0:
+        return "fallback"
+    return "initial" if depth is None or depth == 0 else "unknown"
+
+
 def attempted_retries_for_request(kwargs: Mapping[str, object]) -> int:
     """How many same-group retries async_function_with_retries, or a mid-stream retry, already spent on this request."""
     bucket: Final = _request_metadata_bucket(kwargs)
