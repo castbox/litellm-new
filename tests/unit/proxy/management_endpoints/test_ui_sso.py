@@ -11605,4 +11605,3 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
     )
 
     assert getattr(user, "user_id", None) == "idp-new"
-

@@ -229,9 +229,12 @@ class _GenericSSOProvider(Protocol):
     async def get_login_redirect(self, *, state: str | None = None) -> RedirectResponse: ...
 
 
+_CustomSSOResult: TypeAlias = OpenID | dict[str, object]
+
+
 @runtime_checkable
 class _CustomUISSOSignInHandler(Protocol):
-    async def handle_custom_ui_sso_sign_in(self, request: Request) -> OpenID | dict[str, object]: ...
+    async def handle_custom_ui_sso_sign_in(self, request: Request) -> _CustomSSOResult: ...
 
 
 def _user_meta_db(repo: UserRepository) -> "TableActions[_UserMetadataRow]":
@@ -1339,7 +1342,7 @@ def _cli_sso_sign_in_return_path(*, request: Request, key: str, prefill_user_cod
     return f"{urlparse(sign_in_url).path}?{urlencode({**query, **user_code_query})}"
 
 
-async def _custom_ui_sso_openid(request: Request, handler: object) -> OpenID | dict[str, object]:
+async def _custom_ui_sso_openid(request: Request, handler: object) -> _CustomSSOResult:
     from litellm.proxy.auth.trusted_proxy_utils import require_trusted_proxy_request
     from litellm.proxy.proxy_server import premium_user
 
@@ -1472,9 +1475,7 @@ def generic_response_convertor(
         user_role=user_role,
         extra_fields=extra_fields,
         email_verified=read_email_verified(
-            cast(dict[str, object], response).get(
-                "email_verified"
-            )  # cast-ok: the IdP userinfo JSON object fastapi-sso hands back
+            cast(Mapping[str, object], response).get("email_verified")  # cast-ok: fastapi-sso returns IdP userinfo JSON
         ),
     )
 
@@ -2627,7 +2628,7 @@ async def _complete_cli_sso_callback_session(
     request: Request,
     key: str,
     flow: Mapping[str, object],
-    result: OpenID | dict[str, object],
+    result: _CustomSSOResult,
     parsed_openid_result: ParsedOpenIDResult,
     user_defined_values: SSOUserDefinedValues | None,
     prisma_client: PrismaClient,
