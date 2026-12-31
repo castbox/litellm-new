@@ -1666,6 +1666,15 @@ def transform_request_body(
         model=model,
         custom_llm_provider=custom_llm_provider,
     )
+    if cached_content is not None and system_instructions is not None:
+        raise litellm.BadRequestError(
+            message=(
+                "Gemini cachedContent cannot be combined with system messages. "
+                "Include system instructions in the cached content or omit cached_content."
+            ),
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
     # Checks for 'response_schema' support - if passed in
     if "response_schema" in optional_params:
         supports_response_schema = get_supports_response_schema(model=model, custom_llm_provider=custom_llm_provider)
@@ -1976,6 +1985,10 @@ def _extract_system_instruction_part(message: AllMessageValues) -> PartType | No
         return PartType(text=content)
     text: Final = "".join(map(_part_text, parts_of(content)))
     return PartType(text=text) if isinstance(content, list) else None
+
+
+def has_extractable_system_messages(messages: Sequence[AllMessageValues]) -> bool:
+    return any(_extract_system_instruction_part(message) is not None for message in messages)
 
 
 def transform_system_message(

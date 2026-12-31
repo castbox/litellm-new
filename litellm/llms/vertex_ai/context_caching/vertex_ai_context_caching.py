@@ -24,7 +24,10 @@ from ..common_utils import (
     get_supports_system_message,
     get_vertex_base_url,
 )
-from ..gemini.transformation import reject_system_message_videos
+from ..gemini.transformation import (
+    has_extractable_system_messages,
+    reject_system_message_videos,
+)
 from ..vertex_llm_base import VertexBase
 from .transformation import (
     cached_block_ttl,
@@ -362,11 +365,16 @@ class ContextCachingEndpoints(VertexBase):
         supports_system_message: Final = get_supports_system_message(
             model=model, custom_llm_provider=custom_llm_provider
         )
-        cached_messages, non_cached_messages = separate_cached_messages(
-            messages=messages, supports_system_message=supports_system_message
-        )
+        cached_messages, non_cached_messages = separate_cached_messages(messages=messages)
 
         if len(cached_messages) == 0:
+            return messages, optional_params, None
+
+        if supports_system_message and has_extractable_system_messages(non_cached_messages):
+            verbose_logger.debug(
+                "Vertex AI context caching: non-cached messages include system instructions, "
+                "which Gemini rejects alongside cachedContent. Skipping context caching."
+            )
             return messages, optional_params, None
 
         if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
@@ -538,11 +546,16 @@ class ContextCachingEndpoints(VertexBase):
         supports_system_message: Final = get_supports_system_message(
             model=model, custom_llm_provider=custom_llm_provider
         )
-        cached_messages, non_cached_messages = separate_cached_messages(
-            messages=messages, supports_system_message=supports_system_message
-        )
+        cached_messages, non_cached_messages = separate_cached_messages(messages=messages)
 
         if len(cached_messages) == 0:
+            return messages, optional_params, None
+
+        if supports_system_message and has_extractable_system_messages(non_cached_messages):
+            verbose_logger.debug(
+                "Vertex AI context caching: non-cached messages include system instructions, "
+                "which Gemini rejects alongside cachedContent. Skipping context caching."
+            )
             return messages, optional_params, None
 
         if not gemini_creates_explicit_context_caches(model, custom_llm_provider):

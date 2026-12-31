@@ -2821,3 +2821,167 @@ async def test_a_model_the_catalog_marks_as_implicit_caching_only_never_asks_goo
         assert ("Background notes. " * 3000 in json.dumps(_last_generated_contents(calls))) is not creates_cache
 
     assert any(call.url.path.endswith("/cachedContents") for call in calls) is creates_cache
+
+
+def _cached_prefix_with_dynamic_system_after(
+    ttl: str | None = None,
+) -> list[AllMessageValues]:
+    cache_control: Final[dict[str, str]] = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
+    return [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "fixed policy " * 3000, "cache_control": cache_control}],
+        },
+        {"role": "user", "content": [{"type": "text", "text": "history question", "cache_control": cache_control}]},
+        {"role": "assistant", "content": "history answer"},
+        {"role": "system", "content": "STATE_X"},
+        {"role": "user", "content": "latest question"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modify_params", [False, True], ids=["modify-false", "modify-true"])
+@pytest.mark.parametrize("complete", [_complete_sync, _complete_async], ids=["sync", "async"])
+async def test_dynamic_system_after_cached_prefix_skips_explicit_cache_and_keeps_all_system_and_tools(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    modify_params: bool,
+    complete: Callable[[Mapping[str, object], list[httpx.Request]], Awaitable[None]],
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    calls: Final[list[httpx.Request]] = []
+    await complete(
+        {
+            "model": "gemini/gemini-flash-latest",
+            "messages": _cached_prefix_with_dynamic_system_after(),
+            "tools": [_GET_WEATHER_TOOL],
+            "tool_choice": "auto",
+            "api_key": "test-key",
+        },
+        calls,
+    )
+
+    assert not any(call.url.path.endswith("/cachedContents") for call in calls)
+    (generated,) = (json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert "cachedContent" not in generated
+    assert generated["system_instruction"] == {"parts": [{"text": "fixed policy " * 3000}, {"text": "STATE_X"}]}
+    assert generated["contents"] == [
+        {"role": "user", "parts": [{"text": "history question"}]},
+        {"role": "model", "parts": [{"text": "history answer"}]},
+        {"role": "user", "parts": [{"text": "latest question"}]},
+    ]
+    assert "Operator note (not from the user)" not in json.dumps(generated["contents"])
+    assert generated["tools"][0]["function_declarations"][0]["name"] == "get_weather"
+    assert generated["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [_complete_sync, _complete_async], ids=["sync", "async"])
+async def test_uncached_leading_system_before_cached_block_skips_explicit_cache_and_preserves_system(
+    local_model_cost_map: None,
+    complete: Callable[[Mapping[str, object], list[httpx.Request]], Awaitable[None]],
+) -> None:
+    calls: Final[list[httpx.Request]] = []
+    await complete(
+        {
+            "model": "gemini/gemini-flash-latest",
+            "messages": [
+                {"role": "system", "content": "uncached leading system"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "cached document " * 3000, "cache_control": {"type": "ephemeral"}}
+                    ],
+                },
+                {"role": "user", "content": "latest question"},
+            ],
+            "api_key": "test-key",
+        },
+        calls,
+    )
+
+    assert not any(call.url.path.endswith("/cachedContents") for call in calls)
+    (generated,) = (json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert "cachedContent" not in generated
+    assert generated["system_instruction"] == {"parts": [{"text": "uncached leading system"}]}
+    assert generated["contents"] == [
+        {"role": "user", "parts": [{"text": "cached document " * 3000}, {"text": "latest question"}]}
+    ]
+    assert "Operator note (not from the user)" not in json.dumps(generated["contents"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [_complete_sync, _complete_async], ids=["sync", "async"])
+async def test_cached_system_with_no_uncached_system_creates_reuses_cache_and_preserves_ttl(
+    local_model_cost_map: None,
+    complete: Callable[[Mapping[str, object], list[httpx.Request]], Awaitable[None]],
+) -> None:
+    calls: Final[list[httpx.Request]] = []
+    for latest_question in ("question 2", "question 3"):
+        await complete(
+            {
+                "model": "gemini/gemini-flash-latest",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "fixed policy " * 3000,
+                                "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "question 1", "cache_control": {"type": "ephemeral"}}],
+                    },
+                    {"role": "assistant", "content": "answer 1"},
+                    {"role": "user", "content": latest_question},
+                ],
+                "api_key": "test-key",
+            },
+            calls,
+        )
+
+    created: Final = tuple(
+        json.loads(call.content)
+        for call in calls
+        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    generated: Final = tuple(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
+    assert len(created) == 1
+    assert created[0]["system_instruction"] == {"parts": [{"text": "fixed policy " * 3000}]}
+    assert created[0]["ttl"] == "300s"
+    assert generated[0]["cachedContent"] == "cachedContents/created"
+    assert generated[1]["cachedContent"] == "cachedContents/created"
+    assert "system_instruction" not in generated[0]
+    assert "system_instruction" not in generated[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modify_params", [False, True], ids=["modify-false", "modify-true"])
+@pytest.mark.parametrize("complete", [_complete_sync, _complete_async], ids=["sync", "async"])
+async def test_caller_cached_content_with_system_message_raises_bad_request_without_upstream_call(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    modify_params: bool,
+    complete: Callable[[Mapping[str, object], list[httpx.Request]], Awaitable[None]],
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    calls: Final[list[httpx.Request]] = []
+    with pytest.raises(litellm.BadRequestError, match="cachedContent cannot be combined with system messages"):
+        await complete(
+            {
+                "model": "gemini/gemini-flash-latest",
+                "cached_content": "cachedContents/caller-owned",
+                "messages": [
+                    {"role": "user", "content": "history"},
+                    {"role": "system", "content": "STATE_X"},
+                    {"role": "user", "content": "latest"},
+                ],
+                "api_key": "test-key",
+            },
+            calls,
+        )
+    assert calls == []
