@@ -46,8 +46,6 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     is_system_message,
     message_field,
     parts_of,
-    place_mid_conversation_system,
-    split_leading_system_run,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
@@ -1948,19 +1946,6 @@ def _default_user_message_when_system_message_passed() -> ChatCompletionUserMess
     return ChatCompletionUserMessage(content=".", role="user")
 
 
-def _part_text(part: object) -> str:
-    text: Final = message_field(part, "text")
-    return text if isinstance(text, str) else ""
-
-
-def _system_instruction_part(message: AllMessageValues) -> PartType | None:
-    content: Final = message_field(message, "content")
-    if isinstance(content, str):
-        return PartType(text=content)
-    text: Final = "".join(map(_part_text, parts_of(content)))
-    return PartType(text=text) if isinstance(content, list) else None
-
-
 def _has_video_url_part(message: object) -> bool:
     parts: Final = as_object_list((as_str_mapping(message) or {}).get("content")) or ()
     return any((as_str_mapping(part) or {}).get("type") == "video_url" for part in parts)
@@ -1978,6 +1963,21 @@ def reject_system_message_videos(
     )
 
 
+def _part_text(part: object) -> str:
+    text: Final = message_field(part, "text")
+    return text if isinstance(text, str) else ""
+
+
+def _extract_system_instruction_part(message: AllMessageValues) -> PartType | None:
+    if not is_system_message(message):
+        return None
+    content: Final = message_field(message, "content")
+    if isinstance(content, str):
+        return PartType(text=content)
+    text: Final = "".join(map(_part_text, parts_of(content)))
+    return PartType(text=text) if isinstance(content, list) else None
+
+
 def transform_system_message(
     supports_system_message: bool,
     messages: list[AllMessageValues],
@@ -1986,26 +1986,20 @@ def transform_system_message(
     custom_llm_provider: str | None = None,
 ) -> tuple[SystemInstructions | None, list[AllMessageValues]]:
     """
-    Extracts the leading run of system messages from the openai message list as Gemini system instructions.
+    Extracts the system message from the openai message list.
 
-    Gemini contents only take the user and model roles, so every later system message becomes a user turn
-    in place. Hoisting it into system_instruction would change the head of the prompt every time a client
-    adds a reminder, which breaks implicit prompt caching.
+    Converts the system message to Gemini format
 
     Returns
-    - system_content_blocks: Optional[SystemInstructions] - the leading system messages in Gemini format.
-    - messages: List[AllMessageValues] - the remaining messages in OpenAI format (transformed separately)
+    - system_content_blocks: Optional[SystemInstructions] - the system message list in Gemini format.
+    - messages: List[AllMessageValues] - filtered list of messages in OpenAI format (transformed separately)
     """
     if supports_system_message is not True:
         return None, messages
     reject_system_message_videos(messages, drop_params, model, custom_llm_provider)
-    leading_system_run, rest = split_leading_system_run(messages)
-    parts_by_message: Final = tuple((message, _system_instruction_part(message)) for message in leading_system_run)
-    system_content_blocks: Final = [part for _, part in parts_by_message if part is not None]
-    remaining_messages: Final = [
-        *(message for message, part in parts_by_message if part is None),
-        *place_mid_conversation_system(rest, supports_mid_conversation_system=False),
-    ]
+    extracted: Final = tuple((message, _extract_system_instruction_part(message)) for message in messages)
+    system_content_blocks: Final = [part for _, part in extracted if part is not None]
+    remaining_messages: Final = [message for message, part in extracted if part is None]
     if not system_content_blocks:
         return None, remaining_messages
     return SystemInstructions(parts=system_content_blocks), remaining_messages or [
