@@ -17,7 +17,6 @@ import respx
 
 import litellm
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.gemini import transformation
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -1205,48 +1204,54 @@ def _gemini_request_body(messages: list[openai.AllMessageValues]) -> RequestBody
     )
 
 
-def _exchange_with_a_reminder(turn: int) -> tuple[openai.AllMessageValues, ...]:
-    return (
-        {"role": "user", "content": f"question {turn}"},
-        {"role": "system", "content": f"{turn} of 8 turns used"},
-        {"role": "assistant", "content": f"answer {turn}"},
-    )
-
-
-def _conversation_with_a_reminder_after_each_user_turn(user_turns: int) -> list[openai.AllMessageValues]:
-    exchanges: Final = tuple(chain.from_iterable(map(_exchange_with_a_reminder, range(1, user_turns + 1))))
-    return [{"role": "system", "content": "You are terse."}, *exchanges[:-1]]
-
-
-def test_a_reminder_after_each_user_turn_keeps_the_gemini_prompt_prefix_stable_across_turns():
-    turn_three: Final = _gemini_request_body(_conversation_with_a_reminder_after_each_user_turn(3))
-    turn_four: Final = _gemini_request_body(_conversation_with_a_reminder_after_each_user_turn(4))
-
-    assert turn_three["system_instruction"] == {"parts": [{"text": "You are terse."}]}
-    assert turn_four["system_instruction"] == turn_three["system_instruction"]
-    assert len(turn_four["contents"]) > len(turn_three["contents"])
-    assert turn_four["contents"][: len(turn_three["contents"])] == turn_three["contents"]
-
-
-def test_a_mid_conversation_system_message_reaches_gemini_as_a_user_part_after_the_operator_note():
-    messages: Final = [
-        {"role": "system", "content": "You are terse."},
-        {"role": "system", "content": [{"type": "text", "text": "Answer in "}, {"type": "text", "text": "French."}]},
-        {"role": "user", "content": "question 1"},
-        {"role": "system", "content": "1 of 8 turns used"},
+def test_transform_system_message_hoists_mid_conversation_system_messages_into_system_instruction():
+    messages: Final[list[openai.AllMessageValues]] = [
+        {"role": "system", "content": "You are a roleplay narrator."},
+        {"role": "user", "content": "Hi there."},
+        {"role": "assistant", "content": "Welcome back."},
+        {"role": "system", "content": "State: calm mood."},
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "Continuity: "}, {"type": "text", "text": "stay concise."}],
+        },
+        {"role": "user", "content": "What happens next?"},
     ]
     sent: Final = json.loads(json.dumps(messages))
 
-    body: Final = _gemini_request_body(messages)
+    system_instruction, remaining_messages = transformation.transform_system_message(
+        supports_system_message=True,
+        messages=messages,
+    )
 
-    assert body["system_instruction"] == {"parts": [{"text": "You are terse."}, {"text": "Answer in French."}]}
-    assert body["contents"] == [
-        {
-            "role": "user",
-            "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}],
-        }
+    assert system_instruction == {
+        "parts": [
+            {"text": "You are a roleplay narrator."},
+            {"text": "State: calm mood."},
+            {"text": "Continuity: stay concise."},
+        ]
+    }
+    assert remaining_messages == [
+        {"role": "user", "content": "Hi there."},
+        {"role": "assistant", "content": "Welcome back."},
+        {"role": "user", "content": "What happens next?"},
     ]
+    assert "Operator note (not from the user)" not in json.dumps(remaining_messages)
     assert messages == sent
+
+    body: Final = _gemini_request_body(messages)
+    assert body["system_instruction"] == {
+        "parts": [
+            {"text": "You are a roleplay narrator."},
+            {"text": "State: calm mood."},
+            {"text": "Continuity: stay concise."},
+        ]
+    }
+    assert body["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi there."}]},
+        {"role": "model", "parts": [{"text": "Welcome back."}]},
+        {"role": "user", "parts": [{"text": "What happens next?"}]},
+    ]
+    assert "Operator note (not from the user)" not in json.dumps(body["contents"])
 
 
 def test_a_leading_system_message_with_no_content_sends_only_the_rest_of_the_conversation():
@@ -1256,7 +1261,7 @@ def test_a_leading_system_message_with_no_content_sends_only_the_rest_of_the_con
     assert body["contents"] == [{"role": "user", "parts": [{"text": "question 1"}]}]
 
 
-def test_a_system_message_between_a_tool_call_and_its_result_goes_after_the_function_response():
+def test_system_message_between_tool_call_and_result_is_hoisted_into_system_instruction():
     body: Final = _gemini_request_body(
         [
             {"role": "user", "content": "weather in Boston?"},
@@ -1276,15 +1281,15 @@ def test_a_system_message_between_a_tool_call_and_its_result_goes_after_the_func
         ]
     )
 
+    assert body["system_instruction"] == {"parts": [{"text": "Tool results are authoritative."}]}
     contents: Final = body["contents"]
-    assert "system_instruction" not in body
-    assert [content["role"] for content in contents] == ["user", "model", "user", "user"]
+    assert [content["role"] for content in contents] == ["user", "model", "user"]
     assert contents[1]["parts"][0]["function_call"]["name"] == "get_weather"
     assert contents[2]["parts"][0]["function_response"]["response"] == {"content": "72F"}
-    assert contents[3]["parts"] == [{"text": CONVERTED_SYSTEM_NOTE}, {"text": "Tool results are authoritative."}]
+    assert "Operator note (not from the user)" not in json.dumps(contents)
 
 
-def test_reminders_between_parallel_tool_results_go_after_the_last_function_response():
+def test_system_messages_between_parallel_tool_results_are_hoisted_in_order():
     def call(call_id: str, name: str) -> openai.ChatCompletionAssistantToolCall:
         return {"id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}
 
@@ -1301,16 +1306,52 @@ def test_reminders_between_parallel_tool_results_go_after_the_last_function_resp
         ]
     )
 
+    assert body["system_instruction"] == {
+        "parts": [{"text": "You are terse."}, {"text": "reminder 1"}, {"text": "reminder 2"}]
+    }
     contents: Final = body["contents"]
     assert [content["role"] for content in contents] == ["user", "model", "user", "user"]
     assert [part["function_response"]["name"] for part in contents[2]["parts"]] == ["get_weather", "get_time"]
-    assert contents[3]["parts"] == [
-        {"text": CONVERTED_SYSTEM_NOTE},
-        {"text": "reminder 1"},
-        {"text": CONVERTED_SYSTEM_NOTE},
-        {"text": "reminder 2"},
-        {"text": "thanks"},
+    assert contents[3]["parts"] == [{"text": "thanks"}]
+    assert "Operator note (not from the user)" not in json.dumps(contents)
+
+
+def test_system_only_messages_keep_default_user_turn_without_operator_note():
+    body: Final = _gemini_request_body(
+        [
+            {"role": "system", "content": "Base policy."},
+            {"role": "system", "content": [{"type": "text", "text": "Extra "}, {"type": "text", "text": "rule."}]},
+        ]
+    )
+
+    assert body["system_instruction"] == {"parts": [{"text": "Base policy."}, {"text": "Extra rule."}]}
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "."}]}]
+    assert "Operator note (not from the user)" not in json.dumps(body["contents"])
+
+
+def test_model_without_system_instruction_support_keeps_system_messages_as_plain_user_parts():
+    body: Final = transformation.transform_request_body(
+        messages=[
+            {"role": "system", "content": "Base policy."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "system", "content": "Dynamic state"},
+            {"role": "user", "content": "Next turn"},
+        ],
+        model="gemma-3-27b-it",
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert "system_instruction" not in body
+    assert body["contents"] == [
+        {"role": "user", "parts": [{"text": "Base policy."}, {"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello"}]},
+        {"role": "user", "parts": [{"text": "Dynamic state"}, {"text": "Next turn"}]},
     ]
+    assert "Operator note (not from the user)" not in json.dumps(body["contents"])
 
 
 _STREAMED_ARGS_LOOKUP_TOOL: Final = {
@@ -1449,3 +1490,144 @@ def test_vertex_remote_image_download_and_non_image_passthrough(monkeypatch, res
     assert transformation._process_gemini_media(
         "https://files.test/report.pdf", format="application/pdf", model="unit-gemini"
     ) == {"file_data": {"mime_type": "application/pdf", "file_uri": "https://files.test/report.pdf"}}
+
+
+_VERTEX_MULTI_TURN_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "lookup_scene",
+        "description": "Look up a scene detail.",
+        "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]},
+    },
+}
+
+_VERTEX_RESPONSES_TOOL: Final = {
+    "type": "function",
+    "name": "lookup_scene",
+    "description": "Look up a scene detail.",
+    "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]},
+}
+
+_STRUCTURED_REPLY_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"reply": {"type": "string"}},
+    "required": ["reply"],
+    "additionalProperties": False,
+}
+
+_VERTEX_JSON_ANSWER: Final = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": '{"reply": "Ready."}'}]}, "finishReason": "STOP", "index": 0}
+    ],
+    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4, "totalTokenCount": 16},
+}
+
+
+def _vertex_json_reply(stream: bool) -> httpx.Response:
+    if stream:
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(_VERTEX_JSON_ANSWER)}\r\n\r\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+    return httpx.Response(200, json=_VERTEX_JSON_ANSWER)
+
+
+def _assert_vertex_outbound_mid_system_body(sent_body: Mapping[str, object]) -> None:
+    assert sent_body["system_instruction"] == {
+        "parts": [
+            {"text": "You are a concise narrator."},
+            {"text": "Current state: calm."},
+            {"text": "Continuity guidance: keep tone steady."},
+        ]
+    }
+    assert sent_body["contents"] == [
+        {"role": "user", "parts": [{"text": "Turn 1 user"}]},
+        {"role": "model", "parts": [{"text": "Turn 1 assistant"}]},
+        {"role": "user", "parts": [{"text": "Turn 2 user"}]},
+    ]
+    assert "Operator note (not from the user)" not in json.dumps(sent_body["contents"])
+    assert "cachedContent" not in sent_body
+    tools: Final = cast(list[dict[str, object]], sent_body["tools"])
+    assert tools[0]["function_declarations"][0]["name"] == "lookup_scene"
+    gen_cfg: Final = cast(dict[str, object], sent_body["generationConfig"])
+    assert gen_cfg["response_mime_type"] == "application/json"
+    response_schema: Final = cast(dict[str, object], gen_cfg["response_json_schema"])
+    assert cast(dict[str, dict[str, object]], response_schema["properties"])["reply"]["type"] == "string"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+def test_vertex_chat_completions_hoists_mid_conversation_system_and_keeps_tools_and_schema(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    monkeypatch.setattr(VertexBase, "_ensure_access_token", lambda *args, **kwargs: ("fake-token", "fake-project"))
+    with respx.mock:
+        route: Final = respx.post(url__regex=r"https://.*aiplatform\.googleapis\.com/.*").mock(
+            return_value=_vertex_json_reply(stream)
+        )
+        response: Final = litellm.completion(
+            model="vertex_ai/gemini-3.5-flash-lite",
+            messages=[
+                {"role": "system", "content": "You are a concise narrator."},
+                {"role": "user", "content": "Turn 1 user"},
+                {"role": "assistant", "content": "Turn 1 assistant"},
+                {"role": "system", "content": "Current state: calm."},
+                {"role": "system", "content": "Continuity guidance: keep tone steady."},
+                {"role": "user", "content": "Turn 2 user"},
+            ],
+            tools=[_VERTEX_MULTI_TURN_TOOL],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "scene_reply", "schema": _STRUCTURED_REPLY_SCHEMA},
+            },
+            stream=stream,
+            vertex_project="fake-project",
+            vertex_location="us-central1",
+        )
+        if stream:
+            assert list(response)
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    _assert_vertex_outbound_mid_system_body(sent_body)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+def test_vertex_responses_api_hoists_mid_conversation_system_and_keeps_tools_and_schema(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    monkeypatch.setattr(VertexBase, "_ensure_access_token", lambda *args, **kwargs: ("fake-token", "fake-project"))
+    with respx.mock:
+        route: Final = respx.post(url__regex=r"https://.*aiplatform\.googleapis\.com/.*").mock(
+            return_value=_vertex_json_reply(stream)
+        )
+        response: Final = litellm.responses(
+            model="vertex_ai/gemini-3.5-flash-lite",
+            instructions="You are a concise narrator.",
+            input=[
+                {"role": "user", "content": "Turn 1 user"},
+                {"role": "assistant", "content": "Turn 1 assistant"},
+                {"role": "system", "content": "Current state: calm."},
+                {"role": "system", "content": "Continuity guidance: keep tone steady."},
+                {"role": "user", "content": "Turn 2 user"},
+            ],
+            tools=[_VERTEX_RESPONSES_TOOL],
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "scene_reply",
+                    "schema": _STRUCTURED_REPLY_SCHEMA,
+                }
+            },
+            stream=stream,
+            vertex_project="fake-project",
+            vertex_location="us-central1",
+        )
+        if stream:
+            assert list(response)
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    _assert_vertex_outbound_mid_system_body(sent_body)

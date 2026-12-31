@@ -46,8 +46,6 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     is_system_message,
     message_field,
     parts_of,
-    place_mid_conversation_system,
-    split_leading_system_run,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
@@ -1648,6 +1646,14 @@ def _rewrite_google_maps_response_format(data: RequestBody) -> None:
         _rewrite_mime_type_to_response_format(generation_config)
 
 
+def _extra_body_cached_content(optional_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None:
+        return None
+    candidate: Final = extra_body.get("cachedContent") or extra_body.get("cached_content")
+    return candidate if isinstance(candidate, str) and candidate else None
+
+
 def transform_request_body(
     messages: list[AllMessageValues],
     model: str,
@@ -1661,6 +1667,7 @@ def transform_request_body(
     Common transformation logic across sync + async Gemini /generateContent calls.
     """
     request_params: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
     # Separate system prompt from rest of message
     supports_system_message: Final = get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider)
     system_instructions, messages = transform_system_message(
@@ -1670,6 +1677,16 @@ def transform_request_body(
         model=model,
         custom_llm_provider=custom_llm_provider,
     )
+    effective_cached_content: Final = cached_content or _extra_body_cached_content(tool_settings)
+    if effective_cached_content is not None and system_instructions is not None:
+        raise litellm.BadRequestError(
+            message=(
+                "Gemini cachedContent cannot be combined with system messages. "
+                "Include system instructions in the cached content or omit cached_content."
+            ),
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
     # Checks for 'response_schema' support - if passed in
     if "response_schema" in optional_params:
         supports_response_schema = get_supports_response_schema(model=model, custom_llm_provider=custom_llm_provider)
@@ -1689,7 +1706,6 @@ def transform_request_body(
             litellm_params.update({k: v})
             remove_keys.append(k)
 
-    tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
     tool_fields: Final = _settled_tool_fields(tool_settings)
     optional_params = {k: v for k, v in optional_params.items() if k not in remove_keys and k not in _TOOL_FIELD_KEYS}
 
@@ -1729,7 +1745,7 @@ def transform_request_body(
         data: Final = RequestBody(contents=content)
         # Vertex rejects system_instruction/tools/toolConfig alongside cachedContent.
         # Treat dropping these fields as a request mutation guarded by modify_params.
-        can_send_cache_incompatible_fields: Final = cached_content is None or litellm.modify_params is False
+        can_send_cache_incompatible_fields: Final = effective_cached_content is None or litellm.modify_params is False
         if can_send_cache_incompatible_fields:
             if system_instructions is not None:
                 data["system_instruction"] = system_instructions
@@ -1795,6 +1811,7 @@ def sync_transform_request_body(
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
+    extra_body_cache_name: Final = _extra_body_cached_content(tool_settings)
     (
         messages,
         optional_params,
@@ -1808,7 +1825,7 @@ def sync_transform_request_body(
         client=client,
         timeout=timeout,
         extra_headers=extra_headers,
-        cached_content=caller_cache_name,
+        cached_content=caller_cache_name or extra_body_cache_name,
         logging_obj=logging_obj,
         custom_llm_provider=custom_llm_provider,
         vertex_project=vertex_project,
@@ -1816,13 +1833,18 @@ def sync_transform_request_body(
         vertex_auth_header=vertex_auth_header,
         drop_params=drops_unsupported_params(request_settings.get("drop_params")),
     )
+    resolved_cached_content: Final = (
+        caller_cache_name
+        if caller_cache_name is not None
+        else (None if extra_body_cache_name is not None else cached_content)
+    )
 
     return transform_request_body(
         messages=messages,
         model=model,
         custom_llm_provider=custom_llm_provider,
         litellm_params=litellm_params,
-        cached_content=cached_content,
+        cached_content=resolved_cached_content,
         optional_params=optional_params,
         stream=stream,
     )
@@ -1890,6 +1912,7 @@ async def async_transform_request_body(
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
+    extra_body_cache_name: Final = _extra_body_cached_content(tool_settings)
     (
         messages,
         optional_params,
@@ -1903,13 +1926,18 @@ async def async_transform_request_body(
         client=client,
         timeout=timeout,
         extra_headers=extra_headers,
-        cached_content=caller_cache_name,
+        cached_content=caller_cache_name or extra_body_cache_name,
         logging_obj=logging_obj,
         custom_llm_provider=custom_llm_provider,
         vertex_project=vertex_project,
         vertex_location=vertex_location,
         vertex_auth_header=vertex_auth_header,
         drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
+    resolved_cached_content: Final = (
+        caller_cache_name
+        if caller_cache_name is not None
+        else (None if extra_body_cache_name is not None else cached_content)
     )
 
     inlined_messages: Final = await async_inline_remote_media(
@@ -1926,7 +1954,7 @@ async def async_transform_request_body(
             model=model,
             custom_llm_provider=custom_llm_provider,
             litellm_params=litellm_params,
-            cached_content=cached_content,
+            cached_content=resolved_cached_content,
             optional_params=optional_params,
         )
 
@@ -1935,7 +1963,7 @@ async def async_transform_request_body(
         model=model,
         custom_llm_provider=custom_llm_provider,
         litellm_params=litellm_params,
-        cached_content=cached_content,
+        cached_content=resolved_cached_content,
         optional_params=optional_params,
         stream=stream,
     )
@@ -1948,19 +1976,6 @@ def _default_user_message_when_system_message_passed() -> ChatCompletionUserMess
     This adds a blank user message to the messages list, to ensure that gemini doesn't fail the request.
     """
     return ChatCompletionUserMessage(content=".", role="user")
-
-
-def _part_text(part: object) -> str:
-    text: Final = message_field(part, "text")
-    return text if isinstance(text, str) else ""
-
-
-def _system_instruction_part(message: AllMessageValues) -> PartType | None:
-    content: Final = message_field(message, "content")
-    if isinstance(content, str):
-        return PartType(text=content)
-    text: Final = "".join(map(_part_text, parts_of(content)))
-    return PartType(text=text) if isinstance(content, list) else None
 
 
 def _has_video_url_part(message: object) -> bool:
@@ -1980,6 +1995,25 @@ def reject_system_message_videos(
     )
 
 
+def _part_text(part: object) -> str:
+    text: Final = message_field(part, "text")
+    return text if isinstance(text, str) else ""
+
+
+def _extract_system_instruction_part(message: AllMessageValues) -> PartType | None:
+    if not is_system_message(message):
+        return None
+    content: Final = message_field(message, "content")
+    if isinstance(content, str):
+        return PartType(text=content)
+    text: Final = "".join(map(_part_text, parts_of(content)))
+    return PartType(text=text) if isinstance(content, list) else None
+
+
+def has_extractable_system_messages(messages: Sequence[AllMessageValues]) -> bool:
+    return any(_extract_system_instruction_part(message) is not None for message in messages)
+
+
 def transform_system_message(
     supports_system_message: bool,
     messages: list[AllMessageValues],
@@ -1988,26 +2022,20 @@ def transform_system_message(
     custom_llm_provider: str | None = None,
 ) -> tuple[SystemInstructions | None, list[AllMessageValues]]:
     """
-    Extracts the leading run of system messages from the openai message list as Gemini system instructions.
+    Extracts the system message from the openai message list.
 
-    Gemini contents only take the user and model roles, so every later system message becomes a user turn
-    in place. Hoisting it into system_instruction would change the head of the prompt every time a client
-    adds a reminder, which breaks implicit prompt caching.
+    Converts the system message to Gemini format
 
     Returns
-    - system_content_blocks: Optional[SystemInstructions] - the leading system messages in Gemini format.
-    - messages: List[AllMessageValues] - the remaining messages in OpenAI format (transformed separately)
+    - system_content_blocks: Optional[SystemInstructions] - the system message list in Gemini format.
+    - messages: List[AllMessageValues] - filtered list of messages in OpenAI format (transformed separately)
     """
     if supports_system_message is not True:
         return None, messages
     reject_system_message_videos(messages, drop_params, model, custom_llm_provider)
-    leading_system_run, rest = split_leading_system_run(messages)
-    parts_by_message: Final = tuple((message, _system_instruction_part(message)) for message in leading_system_run)
-    system_content_blocks: Final = [part for _, part in parts_by_message if part is not None]
-    remaining_messages: Final = [
-        *(message for message, part in parts_by_message if part is None),
-        *place_mid_conversation_system(rest, supports_mid_conversation_system=False),
-    ]
+    extracted: Final = tuple((message, _extract_system_instruction_part(message)) for message in messages)
+    system_content_blocks: Final = [part for _, part in extracted if part is not None]
+    remaining_messages: Final = [message for message, part in extracted if part is None]
     if not system_content_blocks:
         return None, remaining_messages
     return SystemInstructions(parts=system_content_blocks), remaining_messages or [

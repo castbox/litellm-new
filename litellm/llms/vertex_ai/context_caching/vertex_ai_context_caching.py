@@ -24,9 +24,13 @@ from ..common_utils import (
     get_supports_system_message,
     get_vertex_base_url,
 )
-from ..gemini.transformation import reject_system_message_videos
+from ..gemini.transformation import (
+    has_extractable_system_messages,
+    reject_system_message_videos,
+)
 from ..vertex_llm_base import VertexBase
 from .transformation import (
+    cached_block_reorders_history,
     cached_block_ttl,
     cached_messages_end_on_supported_turn,
     extract_ttl_from_cached_messages,
@@ -94,6 +98,40 @@ def _reject_system_message_videos_gemini_would_drop(
 ) -> None:
     if supports_system_message:
         reject_system_message_videos(messages, drop_params, model, custom_llm_provider)
+
+
+def _skip_explicit_cache_reason(
+    messages: Sequence[AllMessageValues],
+    cached_messages: Sequence[AllMessageValues],
+    non_cached_messages: Sequence[AllMessageValues],
+    supports_system_message: bool,
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> str | None:
+    if not cached_messages:
+        return ""
+    if supports_system_message and has_extractable_system_messages(non_cached_messages):
+        return (
+            "Vertex AI context caching: non-cached messages include system instructions, "
+            "which Gemini rejects alongside cachedContent. Skipping context caching."
+        )
+    if cached_block_reorders_history(messages):
+        return (
+            "Vertex AI context caching: cached block follows uncached conversation history "
+            "and would reorder messages. Skipping context caching."
+        )
+    if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
+        return (
+            f"Vertex AI context caching: {model} caches implicitly and rejects cachedContents. "
+            "Skipping context caching."
+        )
+    if not cached_messages_end_on_supported_turn(cached_messages):
+        return (
+            "Vertex AI context caching: cached message block ends on a model turn once "
+            "system messages are extracted, which the cachedContents API rejects. "
+            "Skipping context caching."
+        )
+    return None
 
 
 class ContextCachingEndpoints(VertexBase):
@@ -362,26 +400,19 @@ class ContextCachingEndpoints(VertexBase):
         supports_system_message: Final = get_supports_system_message(
             model=model, custom_llm_provider=custom_llm_provider
         )
-        cached_messages, non_cached_messages = separate_cached_messages(
-            messages=messages, supports_system_message=supports_system_message
+        cached_messages, non_cached_messages = separate_cached_messages(messages=messages)
+
+        skip_reason: Final = _skip_explicit_cache_reason(
+            messages=messages,
+            cached_messages=cached_messages,
+            non_cached_messages=non_cached_messages,
+            supports_system_message=supports_system_message,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
         )
-
-        if len(cached_messages) == 0:
-            return messages, optional_params, None
-
-        if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
-            verbose_logger.debug(
-                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. Skipping context caching.",
-                model,
-            )
-            return messages, optional_params, None
-
-        if not cached_messages_end_on_supported_turn(cached_messages):
-            verbose_logger.debug(
-                "Vertex AI context caching: cached message block ends on a model turn once "
-                "system messages are extracted, which the cachedContents API rejects. "
-                "Skipping context caching."
-            )
+        if skip_reason is not None:
+            if skip_reason:
+                verbose_logger.debug("%s", skip_reason)
             return messages, optional_params, None
 
         # Gemini requires a minimum of 1024 tokens for context caching.
@@ -538,26 +569,19 @@ class ContextCachingEndpoints(VertexBase):
         supports_system_message: Final = get_supports_system_message(
             model=model, custom_llm_provider=custom_llm_provider
         )
-        cached_messages, non_cached_messages = separate_cached_messages(
-            messages=messages, supports_system_message=supports_system_message
+        cached_messages, non_cached_messages = separate_cached_messages(messages=messages)
+
+        skip_reason: Final = _skip_explicit_cache_reason(
+            messages=messages,
+            cached_messages=cached_messages,
+            non_cached_messages=non_cached_messages,
+            supports_system_message=supports_system_message,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
         )
-
-        if len(cached_messages) == 0:
-            return messages, optional_params, None
-
-        if not gemini_creates_explicit_context_caches(model, custom_llm_provider):
-            verbose_logger.debug(
-                "Vertex AI context caching: %s caches implicitly and rejects cachedContents. Skipping context caching.",
-                model,
-            )
-            return messages, optional_params, None
-
-        if not cached_messages_end_on_supported_turn(cached_messages):
-            verbose_logger.debug(
-                "Vertex AI context caching: cached message block ends on a model turn once "
-                "system messages are extracted, which the cachedContents API rejects. "
-                "Skipping context caching."
-            )
+        if skip_reason is not None:
+            if skip_reason:
+                verbose_logger.debug("%s", skip_reason)
             return messages, optional_params, None
 
         # Gemini requires a minimum of 1024 tokens for context caching.

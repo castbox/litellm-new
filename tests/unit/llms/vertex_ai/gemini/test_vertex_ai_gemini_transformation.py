@@ -325,11 +325,15 @@ def test_check_if_part_exists_in_parts_camel_case_snake_case():
 
 
 def test_cached_content_respects_modify_params_for_cache_incompatible_fields():
-    """Regression: cachedContent drops system/tools/toolConfig only when modify_params=True."""
+    """Regression: cachedContent drops tools/toolConfig only when modify_params=True,
+    and rejects system messages regardless of modify_params."""
     import litellm
 
     cache_name = "projects/p/locations/us-central1/cachedContents/abc123"
-    messages = [
+    user_only_messages = [
+        {"role": "user", "content": "hi"},
+    ]
+    messages_with_system = [
         {"role": "system", "content": "You are helpful"},
         {"role": "user", "content": "hi"},
     ]
@@ -346,10 +350,10 @@ def test_cached_content_respects_modify_params_for_cache_incompatible_fields():
 
     original_modify_params = litellm.modify_params
     try:
-        # With modify_params=False (default), keep fields even with cachedContent.
+        # With modify_params=False (default), keep tools/toolConfig with cachedContent.
         litellm.modify_params = False
         result = transform_request_body(
-            messages=list(messages),
+            messages=list(user_only_messages),
             model="gemini-2.5-pro",
             optional_params=dict(optional_params),
             custom_llm_provider="vertex_ai",
@@ -357,15 +361,24 @@ def test_cached_content_respects_modify_params_for_cache_incompatible_fields():
             cached_content=cache_name,
         )
         assert result.get("cachedContent") == cache_name
-        assert "system_instruction" in result
         assert "tools" in result
         assert "toolConfig" in result
         assert "contents" in result
 
-        # With modify_params=True, drop cache-incompatible fields.
+        with pytest.raises(litellm.BadRequestError, match="cachedContent cannot be combined with system messages"):
+            transform_request_body(
+                messages=list(messages_with_system),
+                model="gemini-2.5-pro",
+                optional_params=dict(optional_params),
+                custom_llm_provider="vertex_ai",
+                litellm_params={},
+                cached_content=cache_name,
+            )
+
+        # With modify_params=True, drop cache-incompatible tools/toolConfig but still reject system messages.
         litellm.modify_params = True
         result_modify_true = transform_request_body(
-            messages=list(messages),
+            messages=list(user_only_messages),
             model="gemini-2.5-pro",
             optional_params=dict(optional_params),
             custom_llm_provider="vertex_ai",
@@ -373,14 +386,23 @@ def test_cached_content_respects_modify_params_for_cache_incompatible_fields():
             cached_content=cache_name,
         )
         assert result_modify_true.get("cachedContent") == cache_name
-        assert "system_instruction" not in result_modify_true
         assert "tools" not in result_modify_true
         assert "toolConfig" not in result_modify_true
         assert "contents" in result_modify_true
 
+        with pytest.raises(litellm.BadRequestError, match="cachedContent cannot be combined with system messages"):
+            transform_request_body(
+                messages=list(messages_with_system),
+                model="gemini-2.5-pro",
+                optional_params=dict(optional_params),
+                custom_llm_provider="vertex_ai",
+                litellm_params={},
+                cached_content=cache_name,
+            )
+
         # Without cache, fields are always included.
         result_no_cache = transform_request_body(
-            messages=list(messages),
+            messages=list(messages_with_system),
             model="gemini-2.5-pro",
             optional_params=dict(optional_params),
             custom_llm_provider="vertex_ai",
