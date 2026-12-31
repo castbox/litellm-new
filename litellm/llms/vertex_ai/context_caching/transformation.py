@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 from litellm.litellm_core_utils.prompt_templates.factory import convert_to_gemini_tool_call_invoke
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import is_system_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.llms.vertex_ai import CachedContentRequestBody
 from litellm.utils import is_cached_message
@@ -131,6 +132,16 @@ def separate_cached_messages(
         list(messages[first_cached_idx : last_cached_idx + 1]),
         [*messages[:first_cached_idx], *messages[last_cached_idx + 1 :]],
     )
+
+
+def cached_block_reorders_history(messages: Sequence[AllMessageValues]) -> bool:
+    first_cached_idx: Final = next(
+        (idx for idx, message in enumerate(messages) if is_cached_message(message)),
+        None,
+    )
+    if first_cached_idx is None or first_cached_idx == 0:
+        return False
+    return any(not is_system_message(message) for message in messages[:first_cached_idx])
 
 
 def cached_messages_end_on_supported_turn(cached_messages: Sequence[AllMessageValues]) -> bool:
