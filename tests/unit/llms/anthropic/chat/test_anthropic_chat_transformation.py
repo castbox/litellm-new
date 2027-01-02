@@ -2134,7 +2134,7 @@ def test_output_config_format_preservation_and_beta_header():
 
     assert result["output_config"]["format"] == output_format
     assert result["output_config"]["effort"] == "xhigh"
-    assert "structured-outputs-2025-09-25" in headers["anthropic-beta"]
+    assert ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value in headers["anthropic-beta"]
 
 
 def test_effort_beta_header_injection():
@@ -11357,13 +11357,11 @@ async def test_structured_chat_output_on_the_wire(respx_mock, monkeypatch, endpo
     }
     if source == "reasoning":
         assert body["thinking"] == thinking
-    betas = request.headers["anthropic-beta"].split(",")
+    betas: Final = request.headers["anthropic-beta"].split(",")
+    assert ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value in betas
+    assert len(betas) == len(set(betas))
     if model.startswith("xinyuanzhi-bedrock-"):
-        assert "structured-outputs-2025-11-13" in betas
-        assert "structured-outputs-2025-09-25" not in betas
         assert "tools" not in body
-    else:
-        assert "structured-outputs-2025-09-25" in betas
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -11432,7 +11430,7 @@ async def test_drop_unsupported_effort_keeps_explicit_schema_on_the_wire(respx_m
         await litellm.aresponses(**params, input="hi")
     request = route.calls.last.request
     assert json.loads(request.content)["output_config"] == {"format": fmt}
-    assert "structured-outputs-2025-09-25" in request.headers["anthropic-beta"]
+    assert ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value in request.headers["anthropic-beta"]
     assert params["extra_body"] == {"output_config": {"effort": "low"}}
 
 
@@ -11464,3 +11462,91 @@ def test_bedrock_clamps_extra_body_effort_without_losing_schema():
         headers={},
     )
     assert result["output_config"] == {"format": fmt, "effort": "max"}
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_structured_output_streaming_and_non_streaming_use_official_beta(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sse_payload: Final = (
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message",'
+        '"role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,'
+        '"usage":{"input_tokens":1,"output_tokens":0}}}\n\n'
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+        '"content_block":{"type":"text","text":""}}\n\n'
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+        '"delta":{"type":"text_delta","text":"{\\"answer\\":\\"ok\\"}"}}\n\n'
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        '"usage":{"output_tokens":1}}\n\n'
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    )
+    route: Final = respx_mock.post("https://polygate.test/v1/messages").respond(
+        content=sse_payload.encode() if stream else None,
+        headers={"content-type": "text/event-stream"} if stream else None,
+        json=None if stream else _anthropic_message_body([{"type": "text", "text": '{"answer":"ok"}'}], "end_turn"),
+    )
+    schema: Final = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    named: Final = {"name": "answer", "schema": schema}
+    if endpoint == "chat":
+        response: Final = await litellm.acompletion(
+            model="anthropic/claude-sonnet-5-5",
+            api_key="test",
+            api_base="https://polygate.test/v1/messages",
+            messages=[{"role": "user", "content": "hi"}],
+            response_format={"type": "json_schema", "json_schema": named},
+            reasoning_effort="low",
+            stream=stream,
+        )
+        if stream:
+            _ = [chunk async for chunk in response]
+    else:
+        response_obj: Final = await litellm.aresponses(
+            model="anthropic/claude-sonnet-5-5",
+            api_key="test",
+            api_base="https://polygate.test/v1/messages",
+            input="hi",
+            text={"format": {"type": "json_schema", **named}},
+            reasoning={"effort": "low"},
+            stream=stream,
+        )
+        if stream:
+            _ = [event async for event in response_obj]
+
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    betas: Final = request.headers["anthropic-beta"].split(",")
+    assert body.get("stream", False) is stream
+    assert body["output_config"] == {"format": {"type": "json_schema", "schema": schema}, "effort": "low"}
+    assert ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value in betas
+    assert len(betas) == len(set(betas))
+
+
+def test_output_config_beta_header_effort_only_and_dedup() -> None:
+    config: Final = AnthropicConfig()
+    structured_beta: Final = ANTHROPIC_BETA_HEADER_VALUES.STRUCTURED_OUTPUT_2025_09_25.value
+    existing_beta: Final = ANTHROPIC_BETA_HEADER_VALUES.FAST_MODE_2026_02_01.value
+
+    effort_only_headers: Final = config.update_headers_with_optional_anthropic_beta(
+        headers={},
+        optional_params={"output_config": {"effort": "low"}},
+    )
+    assert structured_beta not in effort_only_headers.get("anthropic-beta", "")
+
+    merged_headers: Final = config.update_headers_with_optional_anthropic_beta(
+        headers={"anthropic-beta": f"{existing_beta},{structured_beta}"},
+        optional_params={"output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}},
+    )
+    merged_betas: Final = tuple(b.strip() for b in merged_headers["anthropic-beta"].split(","))
+    assert existing_beta in merged_betas
+    assert merged_betas.count(structured_beta) == 1
